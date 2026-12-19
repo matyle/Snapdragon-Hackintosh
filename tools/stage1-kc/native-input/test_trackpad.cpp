@@ -1,5 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+#include <vector>
 
 #define X1E_TRACKPAD_TEST 1
 #include "X1ETrackpad.h"
@@ -140,10 +142,170 @@ static void testFourFingerSwipe(bool interrupt)
     assert(!X1ETrackpadSwipe::compatible(layout));
 }
 
+static void appendFingerCollection(std::vector<uint8_t> &d)
+{
+    const uint8_t finger[] = {
+        0x05, 0x0d,                   // Usage Page (Digitizers)
+        0x09, 0x22,                   // Usage (Finger)
+        0xa1, 0x02,                   // Collection (Logical)
+        0x09, 0x47,                   //   Usage (Confidence)
+        0x09, 0x42,                   //   Usage (Tip Switch)
+        0x15, 0x00,                   //   Logical Minimum (0)
+        0x25, 0x01,                   //   Logical Maximum (1)
+        0x75, 0x01,                   //   Report Size (1)
+        0x95, 0x02,                   //   Report Count (2)
+        0x81, 0x02,                   //   Input (Data,Var,Abs)
+        0x95, 0x02,                   //   Report Count (2)
+        0x81, 0x03,                   //   Input (Const,Var,Abs)
+        0x75, 0x04,                   //   Report Size (4)
+        0x09, 0x51,                   //   Usage (Contact Identifier)
+        0x25, 0x0f,                   //   Logical Maximum (15)
+        0x95, 0x01,                   //   Report Count (1)
+        0x81, 0x02,                   //   Input (Data,Var,Abs)
+        0x05, 0x01,                   //   Usage Page (Generic Desktop)
+        0x15, 0x00,                   //   Logical Minimum (0)
+        0x26, 0xa8, 0x0e,             //   Logical Maximum (3752)
+        0x75, 0x10,                   //   Report Size (16)
+        0x55, 0x0e,                   //   Unit Exponent (-2)
+        0x65, 0x11,                   //   Unit (SI Linear: cm)
+        0x09, 0x30,                   //   Usage (X)
+        0x35, 0x00,                   //   Physical Minimum (0)
+        0x46, 0x28, 0x05,             //   Physical Maximum (1320 -> 132 mm)
+        0x95, 0x01,                   //   Report Count (1)
+        0x81, 0x02,                   //   Input (Data,Var,Abs)
+        0x46, 0x02, 0x03,             //   Physical Maximum (770 -> 77 mm)
+        0x26, 0x86, 0x08,             //   Logical Maximum (2182)
+        0x09, 0x31,                   //   Usage (Y)
+        0x81, 0x02,                   //   Input (Data,Var,Abs)
+        0xc0,                         // End Collection
+    };
+    d.insert(d.end(), finger, finger + sizeof(finger));
+}
+
+static std::vector<uint8_t> makeVendorHeavyTouchpadRdesc(uint16_t vendorFeatureBytes)
+{
+    std::vector<uint8_t> d;
+    const uint8_t prefix[] = {
+        // Mouse collection with trailing 4-byte vendor feature containing 0xff00:0xc5 at index 1.
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,
+        0x06, 0x00, 0xff, 0x85, 0x0e, 0x09, 0x01, 0x09, 0xc5,
+        0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x04, 0xb1, 0x02,
+        0xc0,
+        // Vendor collection with 4-byte 0xff00:0xc5 (index 0, outside Touch Pad) + large diagnostic feature.
+        0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01,
+        0x85, 0x0d, 0x09, 0xc5, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x04, 0xb1, 0x02,
+        0x85, 0x0c, 0x09, 0xc6, 0x75, 0x08,
+        0x96, uint8_t(vendorFeatureBytes & 0xffu), uint8_t(vendorFeatureBytes >> 8),
+        0xb1, 0x02,
+        0xc0,
+        // Touch Pad (0x0d:0x05) application collection.
+        0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01,
+        0x85, 0x54,
+        0x05, 0x09, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+        0x95, 0x03, 0x81, 0x03,
+        0x05, 0x0d, 0x09, 0x54, 0x25, 0x0f, 0x75, 0x04, 0x95, 0x01, 0x81, 0x02,
+        0x09, 0x56, 0x26, 0xff, 0xff, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+    };
+    d.insert(d.end(), prefix, prefix + sizeof(prefix));
+    for (int i = 0; i < 5; ++i)
+        appendFingerCollection(d);
+    const uint8_t suffix[] = {
+        // Capabilities (id=0x02) + 256-byte THQA blob (id=0x06) inside Touch Pad.
+        0x05, 0x0d, 0x85, 0x02, 0x09, 0x55, 0x09, 0x59, 0x15, 0x00, 0x25, 0x0f,
+        0x75, 0x04, 0x95, 0x02, 0xb1, 0x02,
+        0x06, 0x00, 0xff, 0x85, 0x06, 0x09, 0xc5, 0x15, 0x00, 0x26, 0xff, 0x00,
+        0x75, 0x08, 0x96, 0x00, 0x01, 0xb1, 0x02,
+        0xc0,
+        // Device Configuration (0x0d:0x0e): 16-bit Input Mode (id=0x03) + Selective Reporting (id=0x05).
+        0x05, 0x0d, 0x09, 0x0e, 0xa1, 0x01,
+        0x85, 0x03, 0x09, 0x22, 0xa1, 0x00,
+        0x09, 0x52, 0x15, 0x00, 0x25, 0x0a, 0x75, 0x10, 0x95, 0x01, 0xb1, 0x02,
+        0xc0,
+        0x09, 0x22, 0xa1, 0x00,
+        0x85, 0x05, 0x09, 0x57, 0x09, 0x58, 0x75, 0x01, 0x95, 0x02, 0x25, 0x01, 0xb1, 0x02,
+        0x95, 0x0e, 0xb1, 0x03,
+        0xc0,
+        0xc0,
+    };
+    d.insert(d.end(), suffix, suffix + sizeof(suffix));
+    return d;
+}
+
+static void testVendorFeaturesAndBlobScope()
+{
+    // ELAN 04f3:3303 ships a 1280-byte vendor diagnostic feature (id=0x0c) and a 4-byte 0xff00:0xc5
+    // vendor feature (id=0x0d) ahead of the Touch Pad collection's 256-byte THQA blob (id=0x06).
+    const auto rdesc = makeVendorHeavyTouchpadRdesc(1280);
+    struct hid_ptp_layout layout = {};
+    assert(hid_ptp_layout(rdesc.data(), uint32_t(rdesc.size()), &layout) == HID_PTP_OK);
+    assert(layout.report_id == 0x54 && layout.fingers == 5 && layout.has_confidence == 1);
+    assert(layout.width_um == 132000 && layout.height_um == 77000);
+    assert(layout.blob.report_id == 0x06 && layout.blob.report_bytes == 257);
+    assert(layout.contact_max.report_id == 0x02 && layout.pad_type.report_id == 0x02);
+    assert(layout.input_mode.report_id == 0x03 && layout.input_mode.report_bytes == 3);
+    assert(layout.surface_switch.report_id == 0x05 && layout.button_switch.report_id == 0x05);
+
+    struct hid_mt2 sensor = {};
+    assert(hid_mt2_init(&sensor, &layout) == HID_MT2_OK);
+
+    struct MockDevice {
+        uint8_t mode[3] = {0x03, 0x00, 0x00};
+        uint8_t selective[3] = {};
+    } dev;
+    const struct hid_ptp_io io = {
+        &dev,
+        [](void *ctx, uint8_t id, uint8_t *buf, uint32_t cap, uint32_t *got) -> int {
+            auto &m = *static_cast<MockDevice *>(ctx);
+            if (id == 0x06 && cap >= 257) {
+                memset(buf, 0xa5, 257);
+                buf[0] = 0x06;
+                *got = 257;
+                return 0;
+            }
+            if (id == 0x02 && cap >= 2) {
+                buf[0] = 0x02;
+                buf[1] = 0x05;
+                *got = 2;
+                return 0;
+            }
+            if (id == 0x03 && cap >= 3) {
+                memcpy(buf, m.mode, 3);
+                *got = 3;
+                return 0;
+            }
+            return -1;
+        },
+        [](void *ctx, const uint8_t *report, uint32_t len) -> int {
+            auto &m = *static_cast<MockDevice *>(ctx);
+            if (len == 3 && report[0] == 0x03) {
+                memcpy(m.mode, report, 3);
+                return 0;
+            }
+            if (len == 3 && report[0] == 0x05) {
+                memcpy(m.selective, report, 3);
+                return 0;
+            }
+            return -1;
+        }
+    };
+    uint8_t scratch[264] = {};
+    struct hid_ptp_setup setup = {};
+    assert(hid_ptp_enable(&layout, &io, scratch, sizeof(scratch), &setup) == HID_PTP_ENABLED);
+    assert(setup.blob_read == 1 && setup.blob_bytes == 257);
+    assert(setup.caps_read == 1 && setup.max_contacts == 5 && setup.pad_type == 0);
+    assert(setup.mode_after == HID_PTP_MODE_TOUCHPAD && dev.mode[1] == 3 && dev.mode[2] == 0);
+    assert(setup.selective_written == 1 && dev.selective[1] == 0x03);
+
+    // Feature reports exceeding MAX_FEATURE_BITS (4096 B) are still rejected.
+    const auto oversize = makeVendorHeavyTouchpadRdesc(4097);
+    assert(hid_ptp_layout(oversize.data(), uint32_t(oversize.size()), &layout) == HID_PTP_MALFORMED);
+}
+
 int main()
 {
     testSchedule();
     testFourFingerSwipe(false);
     testFourFingerSwipe(true);
-    puts("trackpad PASS: idle handover, bounded kicks, four-finger PTP merge, MT stages, interrupted release");
+    testVendorFeaturesAndBlobScope();
+    puts("trackpad PASS: idle handover, bounded kicks, four-finger PTP merge, MT stages, interrupted release, ELAN PTP layout");
 }

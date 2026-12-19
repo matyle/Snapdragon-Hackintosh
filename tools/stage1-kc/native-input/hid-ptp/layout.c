@@ -9,7 +9,7 @@
 #define MAX_STACK    8u
 #define MAX_IDS      256u
 #define MAX_INPUT_BITS   (512u * 8u)      /* I2C_HID_MAX_INPUT */
-#define MAX_FEATURE_BITS (1024u * 8u)
+#define MAX_FEATURE_BITS (4096u * 8u)     /* vendor diagnostic features (e.g. ELAN 04f3:3303 id=0x0c, 1280 B) */
 
 #define U_TOUCHPAD   0x000d0005u
 #define U_CONFIG     0x000d000eu
@@ -271,7 +271,7 @@ int hid_ptp_layout(const uint8_t *d, uint32_t len, struct hid_ptp_layout *out)
                                                   : usage == U_BUTTON_SW ? &l->button_switch
                                                   : usage == U_COUNT_MAX ? &l->contact_max
                                                   : usage == U_PAD_TYPE ? &l->pad_type
-                                                  : usage == U_BLOB && i == 0 ? &l->blob : NULL;
+                                                  : usage == U_BLOB && i == 0 && touchpad_depth ? &l->blob : NULL;
                         if (f && id) {
                             wanted = 1;
                             set_feature(f, id, off, &g);
