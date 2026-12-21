@@ -52,6 +52,15 @@ ESP_HEADROOM_BYTES = 8 * 1024 * 1024
 PREV_ENTRY_ID = "macos-prev"
 PREV_ENTRY_TITLE = "macOS 27 (previous kernel, rollback)"
 PREV_KERNEL_REL = "Payloads.prev/kc-x1e.macho"
+UPDATER_ENTRY_ID = "x1e-updater"
+UPDATER_ENTRY_TITLE = "macOS 27 (Wi-Fi Updater & Recovery)"
+UPDATER_KERNEL_REL = "Updater/vmlinuz"
+UPDATER_INITRD_REL = "Updater/initramfs.img"
+UPDATER_DTB_REL = "Updater/x1e80100-lenovo-yoga-slim7x.dtb"
+UPDATER_CMDLINE = (
+    "rdinit=/init console=tty0 clk_ignore_unused pd_ignore_unused "
+    "arm64.nopauth iommu.passthrough=0 deferred_probe_timeout=30"
+)
 MACOS_BACKUP_BASE_REL = "Library/Application Support/X1EUpdate/backups"
 
 
@@ -457,16 +466,21 @@ def synthesize_unixnu_toml(
     *,
     preserve_boot: bool,
     has_prev_kernel: bool,
+    has_wifi_updater: bool = False,
     prev_args_override: Optional[str] = None,
 ) -> str:
     text = _strip_entry_by_id(template_text, PREV_ENTRY_ID)
+    text = _strip_entry_by_id(text, UPDATER_ENTRY_ID)
     if preserve_boot and installed_text:
         saved = _extract_boot_settings(installed_text)
         # Do not keep default = "macos-prev" if Payloads.prev will not exist.
         if not has_prev_kernel and saved.get("default") == f'"{PREV_ENTRY_ID}"':
             saved.pop("default", None)
+        if not has_wifi_updater and saved.get("default") == f'"{UPDATER_ENTRY_ID}"':
+            saved.pop("default", None)
         text = _apply_boot_settings(text, saved)
 
+    extra_blocks: List[str] = []
     if has_prev_kernel:
         prev_args = prev_args_override
         if not prev_args and installed_text:
@@ -479,17 +493,38 @@ def synthesize_unixnu_toml(
         if not prev_args:
             raise UpdateError("cannot determine boot-args for macos-prev fallback entry")
 
-        prev_block = [
-            "# Automatic fallback to the previous working kernel snapshot rotated by tools/update.py.",
-            "[[entry]]",
-            f'id = "{PREV_ENTRY_ID}"',
-            f'title = "{PREV_ENTRY_TITLE}"',
-            'type = "xnu"',
-            f'path = "{PREV_KERNEL_REL}"',
-            f'args = "{prev_args}"',
-            "enabled = true",
-            "",
-        ]
+        extra_blocks.extend(
+            [
+                "# Automatic fallback to the previous working kernel snapshot rotated by tools/update.py.",
+                "[[entry]]",
+                f'id = "{PREV_ENTRY_ID}"',
+                f'title = "{PREV_ENTRY_TITLE}"',
+                'type = "xnu"',
+                f'path = "{PREV_KERNEL_REL}"',
+                f'args = "{prev_args}"',
+                "enabled = true",
+                "",
+            ]
+        )
+
+    if has_wifi_updater:
+        extra_blocks.extend(
+            [
+                "# On-ESP RAM Linux Wi-Fi Updater & Recovery environment.",
+                "[[entry]]",
+                f'id = "{UPDATER_ENTRY_ID}"',
+                f'title = "{UPDATER_ENTRY_TITLE}"',
+                'type = "linux"',
+                f'path = "{UPDATER_KERNEL_REL}"',
+                f'initrd = "{UPDATER_INITRD_REL}"',
+                f'dtb = "{UPDATER_DTB_REL}"',
+                f'args = "{UPDATER_CMDLINE}"',
+                "enabled = true",
+                "",
+            ]
+        )
+
+    if extra_blocks:
         # Insert right before the first `type = "action"` entry (`exit` / `reset`) if present.
         lines = text.splitlines()
         insert_at = len(lines)
@@ -503,7 +538,7 @@ def synthesize_unixnu_toml(
             if any(re.match(r'^\s*type\s*=\s*"action"', lines[i]) for i in range(start_idx, end_idx)):
                 insert_at = start_idx
                 break
-        merged = lines[:insert_at] + prev_block + lines[insert_at:]
+        merged = lines[:insert_at] + extra_blocks + lines[insert_at:]
         text = "\n".join(merged).rstrip() + "\n"
 
     # Validate final synthesized TOML against XNU's 1,023-byte ASCII boot-args limit.
@@ -733,12 +768,17 @@ def build_esp_plan(
     prev_kernel_coherent = coherent_kernel_set_exists(prev_payloads)
     rotate_kernel_to_prev = payload_changing and live_kernel_coherent
     has_prev_kernel_after = rotate_kernel_to_prev or prev_kernel_coherent
+    has_wifi_updater = all(
+        (dst_dir / rel).is_file()
+        for rel in (UPDATER_KERNEL_REL, UPDATER_INITRD_REL, UPDATER_DTB_REL)
+    )
 
     synthesized_toml = synthesize_unixnu_toml(
         config_path.read_text(encoding="utf-8"),
         installed_toml,
         preserve_boot=not reset_config,
         has_prev_kernel=has_prev_kernel_after,
+        has_wifi_updater=has_wifi_updater,
     )
     toml_bytes = synthesized_toml.encode("utf-8")
     toml_new_sha = sha256_bytes(toml_bytes)
@@ -844,10 +884,16 @@ def _backup_directory_verified(src_dir: Path, backup_dir: Path, meta: dict) -> P
     backup_dir.mkdir(parents=True, exist_ok=True)
     files_manifest: Dict[str, str] = {}
     if src_dir.is_dir():
+        bkp_resolved = backup_dir.resolve()
         for root, dirs, files in os.walk(src_dir):
-            dirs.sort()
-            files.sort()
             root_p = Path(root)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not (root_p == src_dir and d == "Updater")
+                and (root_p / d).resolve() != bkp_resolved
+            )
+            files.sort()
             for name in files:
                 src_file = root_p / name
                 if not src_file.is_file():
@@ -1090,11 +1136,16 @@ def rollback_esp(
                 else (installed_toml or "")
             )
             if template_text:
+                has_wifi_updater = all(
+                    (dst_dir / rel).is_file()
+                    for rel in (UPDATER_KERNEL_REL, UPDATER_INITRD_REL, UPDATER_DTB_REL)
+                )
                 toml_str = synthesize_unixnu_toml(
                     template_text,
                     installed_toml,
                     preserve_boot=True,
                     has_prev_kernel=True,
+                    has_wifi_updater=has_wifi_updater,
                 )
                 restores.append(("unixnu.toml", toml_str.encode("utf-8")))
         source_desc = f"on-ESP .prev fallback slots in {dst_dir}"
