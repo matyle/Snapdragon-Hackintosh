@@ -1,0 +1,545 @@
+diff --git a/UniXNUPkg/Library/UniXNULib/Internal.h b/UniXNUPkg/Library/UniXNULib/Internal.h
+index e3a1220..663c377 100644
+--- a/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -666,4 +666,10 @@ UniXNUMenuConfirm (
+   OUT UINTN      *Choice
+   );
+ 
++BOOLEAN
++UniXNUConsumeIscMailbox (
++  IN  UNIXNU_CONFIG  *Config,
++  OUT UINTN          *OutEntryIndex
++  );
++
+ #endif
+diff --git a/UniXNUPkg/Library/UniXNULib/Mailbox.c b/UniXNUPkg/Library/UniXNULib/Mailbox.c
+new file mode 100644
+index 0000000..f1e72c9
+--- /dev/null
++++ b/UniXNUPkg/Library/UniXNULib/Mailbox.c
+@@ -0,0 +1,486 @@
++/** @file
++  One-shot iSC boot mailbox reader for hands-free macOS online OTA and OS switch.
++
++  Design & safety invariants:
++  1. Zero cold-boot overhead on stock installs: only scans `Apple_APFS_ISC`
++     (`69646961-6700-11AA-AA11-00306543ECAC`) when `x1e-updater` is configured in
++     `unixnu.toml` or `\EFI\UniXNU\Updater\mailbox.enable` exists on the ESP.
++  2. Strictly read-only on APFS/iSC (`EFI_BLOCK_IO_PROTOCOL.ReadBlocks` in 4 MiB
++     page-aligned DMA windows, capped at 640 MiB).
++  3. Immune to APFS Copy-on-Write unlinked block replay: cleaning staged files on
++     macOS writes a higher-sequence `Mode = 0` (`DISARMED`) tombstone block, which
++     supersedes any older freed `X1EMBOX1` blocks even if ESP state is lost.
++  4. Power-fail-safe dual-slot A/B consumed state (`last_mailbox_a.bin` and
++     `last_mailbox_b.bin`) with `X1ECNSM1` magic + IEEE CRC32 on FAT32 ESP: writes
++     alternate between A and B and `Flush()` before booting, so an interrupted
++     write can never truncate consumed state back to `Seq = 0` or cause a boot loop.
++
++  Copyright (c) 2026, Snapdragon-Hackintosh contributors.
++  SPDX-License-Identifier: MIT
++**/
++
++#include "Internal.h"
++
++#include <Protocol/BlockIo.h>
++#include <Protocol/PartitionInfo.h>
++
++#define X1E_MBOX_BLOCK_SIZE       4096U
++#define X1E_MBOX_SCAN_PAGES_FAST  1024U  // 4 MiB page-aligned DMA read window
++#define X1E_MBOX_SCAN_PAGES_MIN   256U   // 1 MiB fallback DMA read window
++#define X1E_ISC_MAX_BYTES         (640ULL * 1024ULL * 1024ULL)
++
++#define X1E_MBOX_MODE_DISARMED    0U
++#define X1E_MBOX_MODE_BOOT_ONCE   1U
++#define X1E_MBOX_MODE_APPLY_OTA   2U
++
++#pragma pack(push, 1)
++typedef struct {
++  CHAR8   Magic[8];          // "X1EMBOX1"
++  UINT32  Version;           // 1
++  UINT32  HeaderCrc32;       // IEEE CRC32 over 4096B block with HeaderCrc32 = 0
++  UINT64  Seq;               // Strictly monotonic microsecond sequence
++  UINT8   RequestId[16];     // Random 128-bit request nonce
++  UINT32  Mode;              // 0 = disarmed tombstone, 1 = boot-once, 2 = apply-ota-once
++  UINT32  TotalChunks;
++  UINT64  TotalBytes;
++  UINT8   PayloadSha256[32];
++  CHAR8   TargetEntryId[64]; // NUL-terminated entry id (e.g. "x1e-updater")
++} UNIXNU_ISC_MAILBOX;
++
++typedef struct {
++  CHAR8   Magic[8];               // "X1ECNSM1"
++  UINT32  Version;                // 1
++  UINT32  Crc32;                  // IEEE CRC32 over 40B struct with Crc32 = 0
++  UINT64  ConsumedSeq;
++  UINT8   ConsumedRequestId[16];
++} UNIXNU_ISC_CONSUMED_SLOT;
++#pragma pack(pop)
++
++STATIC EFI_GUID mAppleApfsIscGuid = {
++  0x69646961, 0x6700, 0x11AA, { 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC }
++};
++
++STATIC CONST CHAR16 *mConsumedSlotPaths[2] = {
++  L"\\EFI\\UniXNU\\Updater\\last_mailbox_a.bin",
++  L"\\EFI\\UniXNU\\Updater\\last_mailbox_b.bin"
++};
++
++STATIC
++BOOLEAN
++IsMailboxFeatureEnabled (
++  IN UNIXNU_CONFIG  *Config
++  )
++{
++  UINTN  Idx;
++  VOID   *Data;
++  UINTN  Size;
++
++  for (Idx = 0; Idx < Config->EntryCount; Idx++) {
++    if ((Config->Entries[Idx].Id != NULL) &&
++        (AsciiStrCmp (Config->Entries[Idx].Id, "x1e-updater") == 0))
++    {
++      return TRUE;
++    }
++  }
++
++  if (!EFI_ERROR (UniXNUReadFile (Config->Volume, L"\\EFI\\UniXNU\\Updater\\mailbox.enable", &Data, &Size))) {
++    FreePool (Data);
++    return TRUE;
++  }
++
++  return FALSE;
++}
++
++STATIC
++BOOLEAN
++ValidateConsumedSlot (
++  IN  CONST VOID                *Raw,
++  IN  UINTN                     Size,
++  OUT UNIXNU_ISC_CONSUMED_SLOT  *OutSlot
++  )
++{
++  UNIXNU_ISC_CONSUMED_SLOT  Temp;
++  UINT32                    SavedCrc;
++  UINT32                    CalcCrc;
++
++  if ((Raw == NULL) || (Size != sizeof (UNIXNU_ISC_CONSUMED_SLOT))) {
++    return FALSE;
++  }
++
++  CopyMem (&Temp, Raw, sizeof (Temp));
++  if ((CompareMem (Temp.Magic, "X1ECNSM1", 8) != 0) || (Temp.Version != 1) || (Temp.ConsumedSeq == 0)) {
++    return FALSE;
++  }
++
++  SavedCrc   = Temp.Crc32;
++  Temp.Crc32 = 0;
++  CalcCrc    = 0;
++  if (EFI_ERROR (gBS->CalculateCrc32 (&Temp, sizeof (Temp), &CalcCrc)) || (CalcCrc != SavedCrc)) {
++    return FALSE;
++  }
++
++  Temp.Crc32 = SavedCrc;
++  *OutSlot   = Temp;
++  return TRUE;
++}
++
++STATIC
++VOID
++ReadConsumedState (
++  IN  EFI_HANDLE                Volume,
++  OUT UNIXNU_ISC_CONSUMED_SLOT  *BestState,
++  OUT UINTN                     *ActiveSlotIndex,
++  OUT BOOLEAN                   *CorruptWithoutValid
++  )
++{
++  UINTN                     Slot;
++  VOID                      *Data;
++  UINTN                     Size;
++  UNIXNU_ISC_CONSUMED_SLOT  Cand;
++  BOOLEAN                   HaveValid;
++  BOOLEAN                   SawAnyFile;
++
++  ZeroMem (BestState, sizeof (*BestState));
++  *ActiveSlotIndex     = 1;  // If neither exists, first write goes to slot 0 ('a')
++  *CorruptWithoutValid = FALSE;
++  HaveValid            = FALSE;
++  SawAnyFile           = FALSE;
++
++  for (Slot = 0; Slot < 2; Slot++) {
++    Data = NULL;
++    Size = 0;
++    if (!EFI_ERROR (UniXNUReadFile (Volume, (CHAR16 *)mConsumedSlotPaths[Slot], &Data, &Size))) {
++      SawAnyFile = TRUE;
++      if (ValidateConsumedSlot (Data, Size, &Cand)) {
++        if (!HaveValid || (Cand.ConsumedSeq >= BestState->ConsumedSeq)) {
++          *BestState       = Cand;
++          *ActiveSlotIndex = Slot;
++          HaveValid        = TRUE;
++        }
++      }
++      FreePool (Data);
++    }
++  }
++
++  if (SawAnyFile && !HaveValid) {
++    *CorruptWithoutValid = TRUE;
++  }
++}
++
++STATIC
++EFI_STATUS
++WriteConsumedStateSlot (
++  IN EFI_HANDLE                Volume,
++  IN UINTN                     TargetSlot,
++  IN UINT64                    Seq,
++  IN CONST UINT8               *RequestId
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *Dir;
++  EFI_FILE_PROTOCOL                *File;
++  UNIXNU_ISC_CONSUMED_SLOT         SlotBuf;
++  UINT32                           CalcCrc;
++  UINTN                            WriteSize;
++
++  if ((Volume == NULL) || (TargetSlot >= 2)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  ZeroMem (&SlotBuf, sizeof (SlotBuf));
++  CopyMem (SlotBuf.Magic, "X1ECNSM1", 8);
++  SlotBuf.Version     = 1;
++  SlotBuf.Crc32       = 0;
++  SlotBuf.ConsumedSeq = Seq;
++  CopyMem (SlotBuf.ConsumedRequestId, RequestId, sizeof (SlotBuf.ConsumedRequestId));
++  CalcCrc = 0;
++  Status  = gBS->CalculateCrc32 (&SlotBuf, sizeof (SlotBuf), &CalcCrc);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  SlotBuf.Crc32 = CalcCrc;
++
++  Status = gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = Fs->OpenVolume (Fs, &Root);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Dir = NULL;
++  Status = Root->Open (
++                   Root,
++                   &Dir,
++                   L"\\EFI",
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
++                   EFI_FILE_DIRECTORY
++                   );
++  if (!EFI_ERROR (Status) && (Dir != NULL)) {
++    Dir->Close (Dir);
++  }
++
++  Dir = NULL;
++  Status = Root->Open (
++                   Root,
++                   &Dir,
++                   L"\\EFI\\UniXNU",
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
++                   EFI_FILE_DIRECTORY
++                   );
++  if (!EFI_ERROR (Status) && (Dir != NULL)) {
++    Dir->Close (Dir);
++  }
++
++  Dir = NULL;
++  Status = Root->Open (
++                   Root,
++                   &Dir,
++                   L"\\EFI\\UniXNU\\Updater",
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
++                   EFI_FILE_DIRECTORY
++                   );
++  if (EFI_ERROR (Status)) {
++    Root->Close (Root);
++    return Status;
++  }
++  Dir->Close (Dir);
++
++  // Delete existing inactive slot file first so size never carries stale trailing bytes
++  File = NULL;
++  Status = Root->Open (
++                   Root,
++                   &File,
++                   (CHAR16 *)mConsumedSlotPaths[TargetSlot],
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE,
++                   0
++                   );
++  if (!EFI_ERROR (Status) && (File != NULL)) {
++    (VOID)File->Delete (File);
++  }
++
++  File = NULL;
++  Status = Root->Open (
++                   Root,
++                   &File,
++                   (CHAR16 *)mConsumedSlotPaths[TargetSlot],
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
++                   0
++                   );
++  Root->Close (Root);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  WriteSize = sizeof (SlotBuf);
++  Status    = File->Write (File, &WriteSize, &SlotBuf);
++  if (!EFI_ERROR (Status) && (WriteSize != sizeof (SlotBuf))) {
++    Status = EFI_DEVICE_ERROR;
++  }
++  if (!EFI_ERROR (Status)) {
++    Status = File->Flush (File);
++  }
++  File->Close (File);
++  return Status;
++}
++
++STATIC
++BOOLEAN
++ScanPartitionForBestMailbox (
++  IN  EFI_BLOCK_IO_PROTOCOL  *BlockIo,
++  OUT UNIXNU_ISC_MAILBOX     *BestOut
++  )
++{
++  UINT32              BlockSize;
++  UINT64              TotalBytes;
++  UINTN               ScanPages;
++  UINT8               *ChunkBuf;
++  UINT8               Scratch[X1E_MBOX_BLOCK_SIZE];
++  UINTN               ChunkCap;
++  UINT64              ByteOffset;
++  BOOLEAN             Found;
++  UINT64              BestSeq;
++  UNIXNU_ISC_MAILBOX  *Cand;
++  UINT32              SavedCrc;
++  UINT32              CalcCrc;
++  UINTN               Pos;
++  UINTN               ReadBytes;
++  EFI_LBA             Lba;
++
++  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || !BlockIo->Media->MediaPresent) {
++    return FALSE;
++  }
++
++  BlockSize = BlockIo->Media->BlockSize;
++  if ((BlockSize == 0) || (BlockSize > X1E_MBOX_BLOCK_SIZE) || ((X1E_MBOX_BLOCK_SIZE % BlockSize) != 0)) {
++    return FALSE;
++  }
++
++  TotalBytes = MultU64x32 (BlockIo->Media->LastBlock + 1, BlockSize);
++  if ((TotalBytes < X1E_MBOX_BLOCK_SIZE) || (TotalBytes > X1E_ISC_MAX_BYTES)) {
++    return FALSE;
++  }
++
++  ScanPages = X1E_MBOX_SCAN_PAGES_FAST;
++  ChunkBuf  = AllocatePages (ScanPages);
++  if (ChunkBuf == NULL) {
++    ScanPages = X1E_MBOX_SCAN_PAGES_MIN;
++    ChunkBuf  = AllocatePages (ScanPages);
++    if (ChunkBuf == NULL) {
++      return FALSE;
++    }
++  }
++
++  ChunkCap   = EFI_PAGES_TO_SIZE (ScanPages);
++  ByteOffset = 0;
++  Found      = FALSE;
++  BestSeq    = 0;
++
++  while (ByteOffset + X1E_MBOX_BLOCK_SIZE <= TotalBytes) {
++    ReadBytes = ChunkCap;
++    if (TotalBytes - ByteOffset < (UINT64)ReadBytes) {
++      ReadBytes = (UINTN)((TotalBytes - ByteOffset) & ~(UINT64)(X1E_MBOX_BLOCK_SIZE - 1));
++    }
++    if (ReadBytes < X1E_MBOX_BLOCK_SIZE) {
++      break;
++    }
++
++    Lba = DivU64x32 (ByteOffset, BlockSize);
++    if (EFI_ERROR (BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, Lba, ReadBytes, ChunkBuf))) {
++      break;
++    }
++
++    for (Pos = 0; Pos + X1E_MBOX_BLOCK_SIZE <= ReadBytes; Pos += X1E_MBOX_BLOCK_SIZE) {
++      if (CompareMem (ChunkBuf + Pos, "X1EMBOX1", 8) != 0) {
++        continue;
++      }
++
++      Cand = (UNIXNU_ISC_MAILBOX *)(ChunkBuf + Pos);
++      if ((Cand->Version != 1) || (Cand->Seq == 0) || (Found && (Cand->Seq <= BestSeq))) {
++        continue;
++      }
++
++      SavedCrc = Cand->HeaderCrc32;
++      CopyMem (Scratch, ChunkBuf + Pos, X1E_MBOX_BLOCK_SIZE);
++      ((UNIXNU_ISC_MAILBOX *)Scratch)->HeaderCrc32 = 0;
++      CalcCrc = 0;
++      if (EFI_ERROR (gBS->CalculateCrc32 (Scratch, X1E_MBOX_BLOCK_SIZE, &CalcCrc)) || (CalcCrc != SavedCrc)) {
++        continue;
++      }
++
++      CopyMem (BestOut, Cand, sizeof (*BestOut));
++      BestOut->TargetEntryId[sizeof (BestOut->TargetEntryId) - 1] = '\0';
++      BestSeq = BestOut->Seq;
++      Found   = TRUE;
++    }
++
++    ByteOffset += ReadBytes;
++  }
++
++  FreePages (ChunkBuf, ScanPages);
++  return Found;
++}
++
++BOOLEAN
++UniXNUConsumeIscMailbox (
++  IN  UNIXNU_CONFIG  *Config,
++  OUT UINTN          *OutEntryIndex
++  )
++{
++  EFI_STATUS                   Status;
++  EFI_HANDLE                   *Handles;
++  UINTN                        Count;
++  UINTN                        Idx;
++  EFI_PARTITION_INFO_PROTOCOL  *PartInfo;
++  EFI_BLOCK_IO_PROTOCOL        *BlockIo;
++  UNIXNU_ISC_CONSUMED_SLOT     Consumed;
++  UINTN                        ActiveSlot;
++  UINTN                        NextSlot;
++  BOOLEAN                      CorruptWithoutValid;
++  UNIXNU_ISC_MAILBOX           Cand;
++  UNIXNU_ISC_MAILBOX           Best;
++  BOOLEAN                      HaveBest;
++
++  if ((Config == NULL) || (OutEntryIndex == NULL) || (Config->Volume == NULL) || (Config->EntryCount == 0)) {
++    return FALSE;
++  }
++
++  if (!IsMailboxFeatureEnabled (Config)) {
++    return FALSE;
++  }
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status) || (Handles == NULL)) {
++    return FALSE;
++  }
++
++  HaveBest = FALSE;
++  ZeroMem (&Best, sizeof (Best));
++
++  for (Idx = 0; Idx < Count; Idx++) {
++    Status = gBS->HandleProtocol (Handles[Idx], &gEfiPartitionInfoProtocolGuid, (VOID **)&PartInfo);
++    if (EFI_ERROR (Status) || (PartInfo->Type != PARTITION_TYPE_GPT)) {
++      continue;
++    }
++    if (!CompareGuid (&PartInfo->Info.Gpt.PartitionTypeGUID, &mAppleApfsIscGuid)) {
++      continue;
++    }
++    Status = gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++    if (ScanPartitionForBestMailbox (BlockIo, &Cand)) {
++      if (!HaveBest || (Cand.Seq > Best.Seq)) {
++        Best     = Cand;
++        HaveBest = TRUE;
++      }
++    }
++  }
++
++  FreePool (Handles);
++  if (!HaveBest) {
++    return FALSE;
++  }
++
++  // Mode 0 is an explicit disarm tombstone superseding all older APFS CoW blocks.
++  if (Best.Mode == X1E_MBOX_MODE_DISARMED) {
++    return FALSE;
++  }
++
++  if ((Best.Mode != X1E_MBOX_MODE_BOOT_ONCE) && (Best.Mode != X1E_MBOX_MODE_APPLY_OTA)) {
++    UniXNULog ("mailbox: ignoring unknown mode %u", Best.Mode);
++    return FALSE;
++  }
++
++  ReadConsumedState (Config->Volume, &Consumed, &ActiveSlot, &CorruptWithoutValid);
++  if (CorruptWithoutValid) {
++    UniXNULog ("mailbox: consumed-state slots corrupted with no valid fallback; refusing mailbox to prevent boot loop");
++    return FALSE;
++  }
++
++  if ((Best.Seq <= Consumed.ConsumedSeq) ||
++      (CompareMem (Best.RequestId, Consumed.ConsumedRequestId, sizeof (Best.RequestId)) == 0))
++  {
++    return FALSE;
++  }
++
++  for (Idx = 0; Idx < Config->EntryCount; Idx++) {
++    if ((Config->Entries[Idx].Id != NULL) && (AsciiStrCmp (Config->Entries[Idx].Id, Best.TargetEntryId) == 0)) {
++      NextSlot = (ActiveSlot == 0) ? 1 : 0;
++      Status   = WriteConsumedStateSlot (Config->Volume, NextSlot, Best.Seq, Best.RequestId);
++      if (EFI_ERROR (Status)) {
++        UniXNULog ("mailbox: failed recording dual-slot consumed state on ESP (%r); ignoring mailbox", Status);
++        return FALSE;
++      }
++      *OutEntryIndex = Idx;
++      return TRUE;
++    }
++  }
++
++  UniXNULog ("mailbox: requested entry '%a' not found in config", Best.TargetEntryId);
++  return FALSE;
++}
+diff --git a/UniXNUPkg/Library/UniXNULib/Main.c b/UniXNUPkg/Library/UniXNULib/Main.c
+index c54a57a..2057749 100644
+--- a/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -106,6 +106,21 @@ UniXNURun (
+   UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
+   UniXNUInjectAcpi (&Config, &Stats);
+ 
++  //
++  // Check one-shot iSC boot mailbox (armed from macOS for hands-free OTA or OS switch).
++  // Consumed state is flushed to ESP before booting so an interrupted boot never loops.
++  //
++  if (UniXNUConsumeIscMailbox (&Config, &Index)) {
++    BootCopy = Config.Entries[Index];
++    UniXNULog ("mailbox: one-shot boot into entry '%a'", (BootCopy.Id != NULL) ? BootCopy.Id : "?");
++    Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
++    if ((BootCopy.Type == UniXNUEntryAction) && (BootCopy.Action == UniXNUActionExit)) {
++      return EFI_SUCCESS;
++    }
++    UniXNULog ("mailbox: entry '%a' returned %r; falling back to menu", (BootCopy.Id != NULL) ? BootCopy.Id : "?", Status);
++    gBS->SetWatchdogTimer (0, 0, 0, NULL);
++  }
++
+   UniXNUUiInit (&Config, &Ui);
+ 
+   UnicodeSPrint (
+diff --git a/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 2128590..bfa5818 100644
+--- a/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -22,6 +22,7 @@
+   Inject.c
+   Kext.c
+   Logo.c
++  Mailbox.c
+   Main.c
+   Menu.c
+   Slice.c

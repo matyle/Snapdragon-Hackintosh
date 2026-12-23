@@ -7,9 +7,39 @@ EDK2_DIR="$BUILD_ROOT/mu_basecore"
 SRC_STAGE="$BUILD_ROOT/src"
 WORK_DIR="$BUILD_ROOT/work"
 OUT_EFI="$ROOT_DIR/build/efi"
-JOBS="$(nproc 2>/dev/null || echo 8)"
+JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8)"
 
 mkdir -p "$BUILD_ROOT" "$SRC_STAGE" "$WORK_DIR" "$OUT_EFI"
+
+# Resolve LLVM clang + lld-link + llvm-lib directory on Linux or macOS (Homebrew llvm + lld).
+CLANG_TOOLCHAIN_DIR="/usr/bin/"
+if [ ! -x /usr/bin/lld-link ] || [ ! -x /usr/bin/llvm-lib ]; then
+  TOOL_SHIM_DIR="$BUILD_ROOT/llvm-bin"
+  mkdir -p "$TOOL_SHIM_DIR"
+  FOUND_CLANG=""
+  FOUND_LLD=""
+  for prefix in /opt/homebrew/opt /usr/local/opt; do
+    [ -z "$FOUND_CLANG" ] && [ -x "$prefix/llvm/bin/clang" ] && FOUND_CLANG="$prefix/llvm/bin/clang"
+    [ -z "$FOUND_LLD" ] && [ -x "$prefix/lld/bin/lld-link" ] && FOUND_LLD="$prefix/lld/bin/lld-link"
+    [ -z "$FOUND_LLD" ] && [ -x "$prefix/llvm/bin/lld-link" ] && FOUND_LLD="$prefix/llvm/bin/lld-link"
+  done
+  [ -z "$FOUND_CLANG" ] && FOUND_CLANG="$(command -v clang || true)"
+  [ -z "$FOUND_LLD" ] && FOUND_LLD="$(command -v lld-link || true)"
+  if [ -n "$FOUND_CLANG" ] && [ -n "$FOUND_LLD" ]; then
+    ln -sf "$FOUND_CLANG" "$TOOL_SHIM_DIR/clang"
+    ln -sf "${FOUND_CLANG}++" "$TOOL_SHIM_DIR/clang++" 2>/dev/null || ln -sf "$FOUND_CLANG" "$TOOL_SHIM_DIR/clang++"
+    ln -sf "$FOUND_LLD" "$TOOL_SHIM_DIR/lld-link"
+    CLANG_DIR="$(dirname "$FOUND_CLANG")"
+    for tool in llvm-ar llvm-lib llvm-rc llvm-objcopy llvm-nm llvm-ranlib; do
+      if [ -x "$CLANG_DIR/$tool" ]; then
+        ln -sf "$CLANG_DIR/$tool" "$TOOL_SHIM_DIR/$tool"
+      elif command -v "$tool" >/dev/null 2>&1; then
+        ln -sf "$(command -v "$tool")" "$TOOL_SHIM_DIR/$tool"
+      fi
+    done
+    CLANG_TOOLCHAIN_DIR="$TOOL_SHIM_DIR/"
+  fi
+fi
 
 # mu_basecore release/202608 at the commit the published DarwinBoot.efi was built with
 MU_BASECORE_COMMIT=20fa8d2f08786804a45a048d82aa705b1717fa3b
@@ -48,6 +78,9 @@ fi
 rm -rf "$SRC_STAGE/package" "$SRC_STAGE/DarwinBoot"
 cp -a "$ROOT_DIR/refs/UniXNU_UniXNU/package" "$SRC_STAGE/package"
 cp -a "$ROOT_DIR/refs/UniXNU_DarwinBoot" "$SRC_STAGE/DarwinBoot"
+for p in "$ROOT_DIR"/patches/efi/unixnu-*.patch; do
+  [ -f "$p" ] && patch -p1 -d "$SRC_STAGE/package" -i "$p"
+done
 for p in "$ROOT_DIR"/patches/efi/darwinboot-*.patch; do
   [ -f "$p" ] && patch -p1 -d "$SRC_STAGE/DarwinBoot" -i "$p"
 done
@@ -57,8 +90,8 @@ export PACKAGES_PATH="$SRC_STAGE/package:$SRC_STAGE/DarwinBoot:$EDK2_DIR"
 export EDK_TOOLS_PATH="$EDK2_DIR/BaseTools"
 export CONF_PATH="$WORK_DIR/Conf"
 export PYTHON_COMMAND="python3"
-export CLANG_BIN="/usr/bin/"
-export PATH="$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_PATH/Source/C/bin:$PATH"
+export CLANG_BIN="$CLANG_TOOLCHAIN_DIR"
+export PATH="$CLANG_TOOLCHAIN_DIR:$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_PATH/Source/C/bin:$PATH"
 
 mkdir -p "$CONF_PATH"
 for f in target tools_def build_rule; do
