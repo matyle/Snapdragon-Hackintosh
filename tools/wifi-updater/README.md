@@ -1,30 +1,31 @@
-# X1E On-ESP Wi-Fi & Closed-Loop Remote OTA Updater (`EFI/UniXNU/Updater/`)
+# X1E On-ESP Wi-Fi Recovery & macOS Online Updater (`EFI/UniXNU/Updater/`)
 
-Self-contained ARM64 RAM Linux environment (~75 MiB on `XBOOTLDR` / ESP) plus an Apple-style **zero-external-OS closed-loop remote OTA pipeline** (`UniXNU.efi` one-shot `iSC` mailbox + `remote_ota.py`).
+Self-contained ARM64 RAM Linux Recovery & Updater (~75 MiB on `XBOOTLDR` / ESP) plus an Apple-style **zero-external-OS macOS online update pipeline** (`UniXNU.efi` one-shot `iSC` mailbox + `remote_ota.py`).
 
-Once installed onto the internal boot partition **one time**, Lenovo Yoga Slim 7x (`83ED`) supports two complementary update modes without needing an installed Linux partition, Windows/WSL2, or a USB drive:
+Once installed onto the internal boot partition **one time**, Lenovo Yoga Slim 7x (`83ED`) supports both **macOS Online Updates** and **Standalone Boot-Menu Wi-Fi Recovery** without needing an installed Linux partition, Windows/WSL2, or a USB drive:
 
-1. **Hands-Free Closed-Loop / SSH Remote OTA (`remote_ota.py`)**:
-   Trigger an update directly inside Yoga's own macOS Terminal **or** remotely over SSH from another Mac/PC. `remote_ota.py` verifies the bundle, writes 4 KiB self-indexing `X1EOTAC1` payload chunks + a 4 KiB `X1EMBOX1` one-shot boot mailbox into `/Volumes/iSCBase/`, and reboots:
-   `macOS -> UniXNU.efi (reads iSC mailbox once, records last_mailbox.bin) -> RAM Updater (reassembles & verifies in RAM, atomically updates ESP, preserves .adt/.trustcache, rotates Payloads.prev, arms BootNext) -> macOS`.
-2. **Interactive Boot-Menu Wi-Fi Updater & Recovery (`macOS 27 (Wi-Fi Updater & Recovery)`)**:
-   Select from the UniXNU menu even if macOS fails to boot — connect to Wi-Fi, pull incremental updates from GitHub Releases or a LAN server, roll back one-click to `Payloads.prev`, or export the XNU 512 KiB kernel log ring.
+1. **macOS Online & SSH Remote Updates (`remote_ota.py`)**:
+   Check and trigger updates directly inside Yoga's own macOS Terminal (or remotely over SSH from another Mac/PC). `remote_ota.py` verifies `SHA-256` and `DarwinBoot` binary preflight, writes 4 KiB self-indexing `X1EOTAC1` payload chunks + a 4 KiB `X1EMBOX1` one-shot boot mailbox into `/Volumes/iSCBase/`, and reboots:
+   `macOS -> UniXNU.efi (reads iSC mailbox once, records last_mailbox.bin) -> RAM Updater (reassembles & SHA-256/DarwinBoot-verifies in RAM, atomically updates ESP, preserves .adt/.trustcache, rotates Payloads.prev, arms BootNext) -> macOS`.
+2. **Boot-Menu Wi-Fi Recovery & Updater (`macOS 27 (Wi-Fi Updater & Recovery)`)**:
+   Select directly from the UniXNU boot menu even when macOS cannot boot — connect to Wi-Fi, pull incremental updates from GitHub Releases or a LAN server, roll back one-click to `Payloads.prev`, or export the XNU 512 KiB kernel log ring to ESP.
+
+> Note: Runtime security hardening & cryptographic manifest signing are tracked separately in [Issue #79](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/79) so Recovery and Online OTA stay focused and lightweight in this phase.
 
 ## Safety Guarantees
 
-- **Zero raw writes to APFS / `iSC`**: macOS stages normal unprivileged files in `/Volumes/iSCBase/`; both `UniXNU.efi` (`EFI_BLOCK_IO_PROTOCOL.ReadBlocks`) and RAM Linux (`O_RDONLY`) read `iSC` strictly read-only and record consumed state on FAT32 ESP (`Updater/last_mailbox.bin` and `Updater/last_applied_ota.json`), eliminating boot loops and APFS corruption risk.
+- **Zero raw writes to APFS / `iSC`**: macOS stages normal unprivileged files in `/Volumes/iSCBase/`; both `UniXNU.efi` (`EFI_BLOCK_IO_PROTOCOL.ReadBlocks`) and RAM Linux (`O_RDONLY`) read `iSC` strictly read-only and record consumed state on FAT32 ESP (`Updater/last_mailbox.bin` and `Updater/last_applied_ota.json`), preventing boot loops and APFS corruption.
 - **Zero APFS Data writes**: RAM Linux never mounts macOS `System` or `Data` containers; it mounts only the UniXNU FAT32 boot partition, remounting `rw` solely during atomic `.NEW` payload swaps with SHA-256 read-back verification.
-- **Optional Ed25519 Owner Signature Lock (`owner_ed25519.pub`)**: When `<ESP>/EFI/UniXNU/Updater/owner_ed25519.pub` is present, both unattended `iSC` updates and interactive Wi-Fi updates cryptographically verify `update-manifest.sig` (RFC 8032 Ed25519) before touching ESP.
 - **Preserves machine identity & Apple payloads**: Public OTA bundles omit `.adt` (`serial-number`, `IOPlatformUUID`, `MLB`, `ROM`) and `.trustcache`; the updater automatically retains the target machine's existing sidecars on ESP and runs full `DarwinBoot` structural preflight (`PE32+`, `MH_FILESET`, `ADT`, `TrustCache v1`, `NGPUADD2`, `boot-args <= 1023 B`).
 - **Zero `BootOrder` changes**: Rebooting back to macOS arms one-shot UEFI `BootNext` via `efivarfs` (`BootOrder` is never modified).
 
-## 1. Build Mailbox-Enabled `UniXNU.efi` & ARM64 RAM Updater Bundle
+## 1. Build Mailbox-Enabled `UniXNU.efi` & ARM64 RAM Recovery Bundle
 
 ```bash
 # Build UniXNU.efi (with patches/efi/unixnu-isc-boot-mailbox.patch) + DarwinBoot.efi on Linux or macOS
 bash tools/build-unixnu-efi.sh
 
-# Build the ~75 MiB on-ESP RAM Updater bundle (bundling the new UniXNU.efi)
+# Build the ~75 MiB on-ESP RAM Recovery & Updater bundle
 python3 tools/wifi-updater/build_ram_updater.py \
   --out-dir build/wifi-updater-bundle \
   --firmware-dir /path/to/local/lib-firmware \
@@ -46,42 +47,39 @@ python3 tools/wifi-updater/build_ram_updater.py \
   powershell -ExecutionPolicy Bypass -File .\install-wifi-updater.ps1
   ```
 
-## 3. Closed-Loop In-macOS & SSH Remote Updates (`remote_ota.py`)
+## 3. macOS Online Updates & SSH Remote Updates (`remote_ota.py`)
 
 ```bash
-# A. Check live status on Yoga (locally or over SSH)
-python3 tools/wifi-updater/remote_ota.py status --target <user>@<yoga-host>
+# A. Check online for new GitHub Releases (inside Yoga macOS or with --target <user>@<yoga-host>)
+python3 tools/wifi-updater/remote_ota.py check \
+  --github-repo <owner>/Snapdragon-Hackintosh
 
-# B. Update Yoga directly from GitHub Releases (inside Yoga macOS or remotely over SSH)
-#    Omit --execute first to inspect the read-only dry-run plan!
-python3 tools/wifi-updater/remote_ota.py stage \
+# B. Download, preflight-verify, stage to /Volumes/iSCBase, and auto-reboot to apply
+#    (Omit --execute first to inspect the read-only dry-run plan)
+python3 tools/wifi-updater/remote_ota.py update \
   --github-repo <owner>/Snapdragon-Hackintosh \
-  --target <user>@<yoga-host> \
   --execute --reboot
 
-# C. Push a freshly compiled kernel/bootloader from a build Mac/PC over SSH and auto-reboot
-python3 tools/wifi-updater/remote_ota.py stage \
+# C. Push a freshly compiled kernel/bootloader over SSH from another Mac/PC
+python3 tools/wifi-updater/remote_ota.py update \
   --from-local-build --efi-dir build/efi --kc-dir build/kc \
   --target <user>@<yoga-host> \
   --execute --reboot
 
-# D. Remotely switch next boot once (e.g. rollback to `macos-prev` or enter `x1e-updater`)
-python3 tools/wifi-updater/remote_ota.py boot-once macos-prev \
-  --target <user>@<yoga-host> \
-  --execute --reboot
+# D. One-shot boot into previous kernel (`macos-prev`) or Recovery TUI (`x1e-updater`)
+python3 tools/wifi-updater/remote_ota.py boot-once macos-prev --execute --reboot
 ```
 
-## 4. Optional Ed25519 Owner Signing (`publish_release.py`)
+## 4. Publish or Serve OTA Releases (`publish_release.py`)
 
 ```bash
-# Generate owner keypair (keep .key offline/secret; copy .pub to EFI/UniXNU/Updater/owner_ed25519.pub)
-python3 tools/wifi-updater/publish_release.py keygen --out-prefix ~/.config/x1e-ota/owner_ed25519
-
-# Sign and publish an OTA release to GitHub Releases
+# Publish privacy-safe OTA assets to GitHub Releases
 python3 tools/wifi-updater/publish_release.py github \
   --repo <owner>/Snapdragon-Hackintosh \
-  --tag v2026.12.23 \
-  --sign-key ~/.config/x1e-ota/owner_ed25519.key
+  --tag v2026.12.23
+
+# Or serve directly on LAN over HTTP
+python3 tools/wifi-updater/publish_release.py serve --port 8765
 ```
 
 ## Verification

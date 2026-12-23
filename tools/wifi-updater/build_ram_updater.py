@@ -884,9 +884,6 @@ mkdir -p "$ESP/EFI/UniXNU/Updater"
 cp -f "$HERE/EFI/UniXNU/Updater/vmlinuz" "$ESP/EFI/UniXNU/Updater/vmlinuz"
 cp -f "$HERE/EFI/UniXNU/Updater/initramfs.img" "$ESP/EFI/UniXNU/Updater/initramfs.img"
 cp -f "$HERE/EFI/UniXNU/Updater/x1e80100-lenovo-yoga-slim7x.dtb" "$ESP/EFI/UniXNU/Updater/x1e80100-lenovo-yoga-slim7x.dtb"
-if [ -f "$HERE/EFI/UniXNU/Updater/owner_ed25519.pub" ]; then
-  cp -f "$HERE/EFI/UniXNU/Updater/owner_ed25519.pub" "$ESP/EFI/UniXNU/Updater/owner_ed25519.pub"
-fi
 if [ ! -f "$ESP/EFI/UniXNU/Updater/sources.json" ]; then
   cp -f "$HERE/EFI/UniXNU/Updater/sources.json" "$ESP/EFI/UniXNU/Updater/sources.json"
 fi
@@ -956,9 +953,6 @@ try {
   Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\vmlinuz" "$Dst\\vmlinuz"
   Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\initramfs.img" "$Dst\\initramfs.img"
   Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\x1e80100-lenovo-yoga-slim7x.dtb" "$Dst\\x1e80100-lenovo-yoga-slim7x.dtb"
-  if (Test-Path "$Here\\EFI\\UniXNU\\Updater\\owner_ed25519.pub") {
-    Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\owner_ed25519.pub" "$Dst\\owner_ed25519.pub"
-  }
   if (-not (Test-Path "$Dst\\sources.json")) {
     Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\sources.json" "$Dst\\sources.json"
   }
@@ -1037,7 +1031,6 @@ def build_updater_bundle(
     wifi_psk: Optional[str] = None,
     unixnu_efi: Optional[Path] = None,
     darwinboot_efi: Optional[Path] = None,
-    owner_pubkey: Optional[Path] = None,
 ) -> Dict[str, object]:
     print("[1/5] Fetching and verifying pinned Ubuntu arm64 packages...", flush=True)
     k_img_deb = fetch_verified(KERNEL_DEBS[0], cache_dir)
@@ -1195,7 +1188,7 @@ def build_updater_bundle(
             ndir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(notice, ndir / "copyright")
 
-        # Embed our X1E Updater + incremental update + iSC mailbox/Ed25519 engine
+        # Embed our X1E Recovery + incremental update + iSC mailbox online update engine
         shutil.copy2(ROOT / "tools/update.py", root / "opt/x1e-updater/tools/update.py")
         shutil.copy2(ROOT / "tools/check-bootargs-len.py", root / "opt/x1e-updater/tools/check-bootargs-len.py")
         shutil.copy2(HERE / "x1e_net.py", root / "opt/x1e-updater/tools/wifi-updater/x1e_net.py")
@@ -1253,9 +1246,6 @@ def build_updater_bundle(
         shutil.copy2(darwinboot_efi, drv_dir / "DarwinBoot.efi")
         bundled_darwinboot_efi = True
 
-    if owner_pubkey is not None:
-        shutil.copy2(owner_pubkey, updater_esp / "owner_ed25519.pub")
-
     write_installer_scripts(out_dir)
 
     summary = {
@@ -1275,7 +1265,6 @@ def build_updater_bundle(
         "wcn7850_firmware": has_wcn7850,
         "bundled_mailbox_unixnu_efi": bundled_unixnu_efi,
         "bundled_darwinboot_efi": bundled_darwinboot_efi,
-        "owner_pubkey_locked": owner_pubkey is not None,
     }
     (out_dir / "BUILD-SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print("\nBuild complete:")
@@ -1301,7 +1290,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--wifi-psk", default=None, help="Optional pre-seeded Wi-Fi password")
     ap.add_argument("--unixnu-efi", type=Path, default=None, help="Optional mailbox-enabled UniXNU.efi to bundle")
     ap.add_argument("--darwinboot-efi", type=Path, default=None, help="Optional DarwinBoot.efi to bundle")
-    ap.add_argument("--owner-pubkey", type=Path, default=None, help="Optional owner_ed25519.pub to pin on ESP")
     args = ap.parse_args(argv)
 
     fw_dirs = list(args.firmware_dir)
@@ -1319,7 +1307,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wifi_psk=args.wifi_psk,
         unixnu_efi=args.unixnu_efi,
         darwinboot_efi=args.darwinboot_efi,
-        owner_pubkey=args.owner_pubkey,
     )
     return 0
 

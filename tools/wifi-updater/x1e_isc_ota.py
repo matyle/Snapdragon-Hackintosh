@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""iSC one-shot boot mailbox, 4 KiB self-indexing OTA chunk staging, and Ed25519 signing.
+"""iSC one-shot boot mailbox and 4 KiB self-indexing OTA chunk staging for macOS online updates.
 
 Enables Apple-style zero-external-OS closed-loop updates from inside macOS (including over SSH):
 1. On macOS, normal unprivileged files are written to `/Volumes/iSCBase/`:
@@ -15,10 +15,10 @@ Enables Apple-style zero-external-OS closed-loop updates from inside macOS (incl
    `\\EFI\\UniXNU\\Updater\\last_mailbox.bin` on its own FAT32 ESP (`Flush()` before booting so an
    interrupted boot can never loop), and boots `x1e-updater` with zero keypresses.
 3. Inside RAM Linux, `x1e_updater_ui.py` scans `iSC` read-only (`O_RDONLY`), reassembles all
-   `X1EOTAC1` chunks matching `request_id`, verifies full 256-bit `SHA-256` + optional owner
-   `Ed25519` signature + `DarwinBoot` structural preflight, atomically updates ESP (preserving
-   machine `.adt`/`.trustcache` and rotating `Payloads.prev`), records `last_applied_ota.json`,
-   arms one-shot `BootNext`, and reboots straight back into macOS.
+   `X1EOTAC1` chunks matching `request_id`, verifies full 256-bit `SHA-256` + `DarwinBoot`
+   structural preflight, atomically updates ESP (preserving machine `.adt`/`.trustcache` and
+   rotating `Payloads.prev`), records `last_applied_ota.json`, arms one-shot `BootNext`, and
+   reboots straight back into macOS.
 
 Neither `UniXNU.efi` nor RAM Linux ever writes a single byte to `iSC` or APFS.
 """
@@ -68,11 +68,10 @@ assert CHUNK_DATA_CAP == 4064
 MAILBOX_FILENAME = ".x1e-ota-mailbox.bin"
 PAYLOAD_CHUNKS_FILENAME = ".x1e-ota-payload.chunks"
 STAGE_META_FILENAME = ".x1e-ota-meta.json"
-MANIFEST_SIG_CONTEXT = b"X1E-OTA-MANIFEST-v1\n"
 
 
 class IscOtaError(RuntimeError):
-    """Raised when staging, scanning, reassembly, or signature verification fails."""
+    """Raised when staging, scanning, reassembly, or manifest verification fails."""
 
 
 @dataclass(frozen=True)
@@ -92,187 +91,6 @@ class IscMailbox:
     @property
     def payload_sha256_hex(self) -> str:
         return self.payload_sha256.hex()
-
-
-# ---------------------------------------------------------------------------
-# Pure-Python RFC 8032 Ed25519 (zero C dependencies for minimal initramfs)
-# ---------------------------------------------------------------------------
-
-_ED_P = (1 << 255) - 19
-_ED_L = (1 << 252) + 27742317777372353535851937790883648493
-_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
-_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
-
-
-def _ed_recover_x(y: int, sign: int) -> Optional[int]:
-    if y >= _ED_P:
-        return None
-    x2 = ((y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P)) % _ED_P
-    if x2 == 0:
-        return None if sign else 0
-    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
-    if (x * x - x2) % _ED_P != 0:
-        x = (x * _ED_I) % _ED_P
-    if (x * x - x2) % _ED_P != 0:
-        return None
-    if (x & 1) != sign:
-        x = _ED_P - x
-    return x
-
-
-_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
-_BX = _ed_recover_x(_BY, 0)
-assert _BX is not None
-_ED_B = (_BX, _BY, 1, (_BX * _BY) % _ED_P)
-
-
-def _ed_add(
-    p1: Tuple[int, int, int, int],
-    p2: Tuple[int, int, int, int],
-) -> Tuple[int, int, int, int]:
-    x1, y1, z1, t1 = p1
-    x2, y2, z2, t2 = p2
-    a = ((y1 - x1) * (y2 - x2)) % _ED_P
-    b = ((y1 + x1) * (y2 + x2)) % _ED_P
-    c = (t1 * 2 * _ED_D * t2) % _ED_P
-    d = (z1 * 2 * z2) % _ED_P
-    e = (b - a) % _ED_P
-    f = (d - c) % _ED_P
-    g = (d + c) % _ED_P
-    h = (b + a) % _ED_P
-    return (e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P
-
-
-def _ed_mul(pt: Tuple[int, int, int, int], scalar: int) -> Tuple[int, int, int, int]:
-    acc = (0, 1, 1, 0)
-    addend = pt
-    k = scalar
-    while k > 0:
-        if k & 1:
-            acc = _ed_add(acc, addend)
-        addend = _ed_add(addend, addend)
-        k >>= 1
-    return acc
-
-
-def _ed_encode_point(pt: Tuple[int, int, int, int]) -> bytes:
-    x, y, z, _ = pt
-    zi = pow(z, _ED_P - 2, _ED_P)
-    ax = (x * zi) % _ED_P
-    ay = (y * zi) % _ED_P
-    enc = bytearray(ay.to_bytes(32, "little"))
-    enc[31] |= (ax & 1) << 7
-    return bytes(enc)
-
-
-def _ed_decode_point(raw: bytes) -> Optional[Tuple[int, int, int, int]]:
-    if len(raw) != 32:
-        return None
-    y_bytes = bytearray(raw)
-    sign = (y_bytes[31] >> 7) & 1
-    y_bytes[31] &= 0x7F
-    y = int.from_bytes(y_bytes, "little")
-    x = _ed_recover_x(y, sign)
-    if x is None:
-        return None
-    return (x, y, 1, (x * y) % _ED_P)
-
-
-def _ed_secret_expand(seed32: bytes) -> Tuple[int, bytes]:
-    if len(seed32) != 32:
-        raise ValueError("Ed25519 private seed must be 32 bytes")
-    h = bytearray(hashlib.sha512(seed32).digest())
-    h[0] &= 248
-    h[31] &= 127
-    h[31] |= 64
-    s = int.from_bytes(h[:32], "little")
-    return s, bytes(h[32:])
-
-
-def ed25519_public_from_seed(seed32: bytes) -> bytes:
-    s, _ = _ed_secret_expand(seed32)
-    return _ed_encode_point(_ed_mul(_ED_B, s))
-
-
-def ed25519_keygen() -> Tuple[bytes, bytes]:
-    """Return `(private_seed_32B, public_key_32B)`."""
-    seed = secrets.token_bytes(32)
-    return seed, ed25519_public_from_seed(seed)
-
-
-def ed25519_sign(seed32: bytes, message: bytes) -> bytes:
-    """Sign `message` using a 32-byte RFC 8032 Ed25519 private seed; returns 64-byte signature."""
-    s, prefix = _ed_secret_expand(seed32)
-    pub = _ed_encode_point(_ed_mul(_ED_B, s))
-    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED_L
-    r_enc = _ed_encode_point(_ed_mul(_ED_B, r))
-    k = int.from_bytes(hashlib.sha512(r_enc + pub + message).digest(), "little") % _ED_L
-    s_scalar = (r + k * s) % _ED_L
-    return r_enc + s_scalar.to_bytes(32, "little")
-
-
-def ed25519_verify(pubkey32: bytes, message: bytes, signature64: bytes) -> bool:
-    """Verify a 64-byte RFC 8032 Ed25519 signature against a 32-byte public key."""
-    if len(pubkey32) != 32 or len(signature64) != 64:
-        return False
-    a_pt = _ed_decode_point(pubkey32)
-    r_pt = _ed_decode_point(signature64[:32])
-    if a_pt is None or r_pt is None:
-        return False
-    s_scalar = int.from_bytes(signature64[32:], "little")
-    if s_scalar >= _ED_L:
-        return False
-    k = int.from_bytes(hashlib.sha512(signature64[:32] + pubkey32 + message).digest(), "little") % _ED_L
-    lhs = _ed_encode_point(_ed_mul(_ED_B, s_scalar))
-    rhs = _ed_encode_point(_ed_add(r_pt, _ed_mul(a_pt, k)))
-    return secrets.compare_digest(lhs, rhs)
-
-
-def parse_hex_key(text: str, expected_bytes: int, label: str) -> bytes:
-    cleaned = "".join(
-        ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
-    )
-    try:
-        raw = bytes.fromhex(cleaned)
-    except ValueError as exc:
-        raise IscOtaError(f"invalid hex in {label}: {exc}") from exc
-    if len(raw) != expected_bytes:
-        raise IscOtaError(f"{label} must be {expected_bytes} bytes ({expected_bytes * 2} hex chars)")
-    return raw
-
-
-def sign_manifest_bytes(manifest_bytes: bytes, seed32: bytes) -> dict:
-    pub = ed25519_public_from_seed(seed32)
-    sig = ed25519_sign(seed32, MANIFEST_SIG_CONTEXT + manifest_bytes)
-    return {
-        "alg": "ed25519",
-        "context": "X1E-OTA-MANIFEST-v1",
-        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
-        "pubkey": pub.hex(),
-        "sig": sig.hex(),
-    }
-
-
-def verify_manifest_signature(manifest_bytes: bytes, sig_doc: dict, trusted_pubkey32: bytes) -> None:
-    if not isinstance(sig_doc, dict) or sig_doc.get("alg") != "ed25519":
-        raise IscOtaError("update-manifest.sig missing or unsupported algorithm (expected ed25519)")
-    if sig_doc.get("context") != "X1E-OTA-MANIFEST-v1":
-        raise IscOtaError(f"unexpected signature context: {sig_doc.get('context')!r}")
-    want_sha = hashlib.sha256(manifest_bytes).hexdigest()
-    if sig_doc.get("manifest_sha256") != want_sha:
-        raise IscOtaError("update-manifest.sig manifest_sha256 mismatch")
-    try:
-        doc_pub = bytes.fromhex(str(sig_doc.get("pubkey", "")))
-        sig_raw = bytes.fromhex(str(sig_doc.get("sig", "")))
-    except ValueError as exc:
-        raise IscOtaError(f"malformed hex in update-manifest.sig: {exc}") from exc
-    if not secrets.compare_digest(doc_pub, trusted_pubkey32):
-        raise IscOtaError(
-            f"OTA bundle signed by untrusted public key {doc_pub.hex()[:16]}... "
-            f"(expected owner key {trusted_pubkey32.hex()[:16]}...)"
-        )
-    if not ed25519_verify(trusted_pubkey32, MANIFEST_SIG_CONTEXT + manifest_bytes, sig_raw):
-        raise IscOtaError("Ed25519 signature verification FAILED for update-manifest.json")
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +248,7 @@ def cleanup_isc_dir(isc_dir: Path) -> List[str]:
 
 
 def pack_ota_release_dir_to_tar(ota_dir: Path) -> bytes:
-    """Pack a validated `publish_release.py` directory (`update-manifest.json` + assets + optional `.sig`)
+    """Pack a validated `publish_release.py` directory (`update-manifest.json` + assets)
     into an uncompressed deterministic tar archive for 4 KiB `X1EOTAC1` chunking.
     """
     manifest_p = ota_dir / "update-manifest.json"
@@ -438,8 +256,6 @@ def pack_ota_release_dir_to_tar(ota_dir: Path) -> bytes:
         raise IscOtaError(f"missing {manifest_p}")
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     names = ["update-manifest.json"]
-    if (ota_dir / "update-manifest.sig").is_file():
-        names.append("update-manifest.sig")
     for asset_name in sorted(manifest.get("files", {}).keys()):
         ap = ota_dir / asset_name
         if not ap.is_file():
@@ -556,12 +372,7 @@ def stage_boot_once_to_isc_dir(isc_dir: Path, target_entry_id: str) -> IscMailbo
 # ---------------------------------------------------------------------------
 
 def locate_isc_byte_range(source: Path) -> Tuple[Path, int, int]:
-    """Return `(device_or_image_path, start_byte, length_bytes)` for the Apple_APFS_ISC partition.
-
-    Accepts either:
-    - A whole-disk block device or GPT disk image (e.g. `/dev/nvme0n1`): parses LBA 1 GPT for `69646961-...`.
-    - A partition block device or raw partition image (e.g. `/dev/nvme0n1p8` or `isc.img`): returns `(source, 0, size)`.
-    """
+    """Return `(device_or_image_path, start_byte, length_bytes)` for the Apple_APFS_ISC partition."""
     with open(source, "rb") as f:
         f.seek(0)
         head = f.read(1024)
@@ -596,7 +407,6 @@ def scan_isc_best_mailbox(source: Path) -> Optional[IscMailbox]:
             if len(buf) < BLOCK_SIZE:
                 break
             rem -= len(buf)
-            # Fast substring hop over 1 MiB buffer instead of Python loop over every 4 KiB page
             search_pos = 0
             while True:
                 hit = buf.find(MBOX_MAGIC, search_pos)
@@ -622,7 +432,7 @@ def reassemble_ota_tar_from_isc(source: Path, mbox: IscMailbox) -> bytes:
 
     dev_path, start_byte, length_bytes = locate_isc_byte_range(source)
     found_chunks: Dict[int, bytes] = {}
-    needle = CHUNK_MAGIC + mbox.request_id  # 24-byte exact prefix filter!
+    needle = CHUNK_MAGIC + mbox.request_id  # 24-byte exact prefix filter
 
     with open(dev_path, "rb") as f:
         f.seek(start_byte)
@@ -666,14 +476,9 @@ def reassemble_ota_tar_from_isc(source: Path, mbox: IscMailbox) -> bytes:
     return assembled
 
 
-def extract_and_verify_ota_tar(
-    ota_tar_bytes: bytes,
-    dest_dir: Path,
-    *,
-    trusted_pubkey32: Optional[bytes] = None,
-) -> dict:
-    """Safely extract `ota_tar_bytes` into `dest_dir`, verify optional owner Ed25519 signature,
-    and verify every asset's exact size and SHA-256 against `update-manifest.json`.
+def extract_and_verify_ota_tar(ota_tar_bytes: bytes, dest_dir: Path) -> dict:
+    """Safely extract `ota_tar_bytes` into `dest_dir` and verify every asset's exact size
+    and SHA-256 against `update-manifest.json`.
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(ota_tar_bytes), mode="r:*") as tf:
@@ -688,22 +493,7 @@ def extract_and_verify_ota_tar(
     manifest_p = dest_dir / "update-manifest.json"
     if not manifest_p.is_file():
         raise IscOtaError("staged OTA archive missing update-manifest.json")
-    manifest_bytes = manifest_p.read_bytes()
-    manifest = json.loads(manifest_bytes.decode("utf-8"))
-
-    sig_p = dest_dir / "update-manifest.sig"
-    if trusted_pubkey32 is not None:
-        if not sig_p.is_file():
-            raise IscOtaError(
-                "owner_ed25519.pub is configured on ESP, so unsigned OTA bundles (missing update-manifest.sig) are rejected"
-            )
-        sig_doc = json.loads(sig_p.read_text(encoding="utf-8"))
-        verify_manifest_signature(manifest_bytes, sig_doc, trusted_pubkey32)
-    elif sig_p.is_file():
-        # Even without a pinned owner key on ESP, verify self-consistency of an attached signature
-        sig_doc = json.loads(sig_p.read_text(encoding="utf-8"))
-        doc_pub = parse_hex_key(str(sig_doc.get("pubkey", "")), 32, "update-manifest.sig pubkey")
-        verify_manifest_signature(manifest_bytes, sig_doc, doc_pub)
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
 
     files_map = manifest.get("files", {})
     if not isinstance(files_map, dict) or not files_map:

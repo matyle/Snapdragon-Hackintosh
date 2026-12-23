@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Unit, Ed25519 RFC 8032, local-HTTP OTA, and closed-loop iSC mailbox tests for tools/wifi-updater/."""
+"""Unit, local-HTTP Wi-Fi Recovery, and macOS closed-loop iSC online update tests for tools/wifi-updater/."""
 from __future__ import annotations
 
 import functools
@@ -35,47 +35,6 @@ UI = _load("x1e_ui", ROOT / "tools/wifi-updater/x1e_updater_ui.py")
 REM = _load("x1e_remote_ota", ROOT / "tools/wifi-updater/remote_ota.py")
 
 
-def test_ed25519_rfc8032_vectors_and_tamper_rejection():
-    """Verify pure-Python Ed25519 against official RFC 8032 Section 7.1 Test Vectors 1 & 2."""
-    # RFC 8032 Test 1 (empty message)
-    sk1 = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-    pk1 = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
-    sig1 = bytes.fromhex(
-        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
-        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
-    )
-    assert ISC.ed25519_public_from_seed(sk1) == pk1
-    assert ISC.ed25519_sign(sk1, b"") == sig1
-    assert ISC.ed25519_verify(pk1, b"", sig1)
-    assert not ISC.ed25519_verify(pk1, b"x", sig1)
-
-    # RFC 8032 Test 2 (1-byte 0x72)
-    sk2 = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
-    pk2 = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
-    sig2 = bytes.fromhex(
-        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
-        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
-    )
-    assert ISC.ed25519_public_from_seed(sk2) == pk2
-    assert ISC.ed25519_sign(sk2, b"\x72") == sig2
-    assert ISC.ed25519_verify(pk2, b"\x72", sig2)
-
-    # Manifest sign + tamper checks
-    manifest_raw = b'{"version":"v1"}\n'
-    sig_doc = ISC.sign_manifest_bytes(manifest_raw, sk1)
-    ISC.verify_manifest_signature(manifest_raw, sig_doc, pk1)
-    for bad_fn in (
-        lambda: ISC.verify_manifest_signature(b'{"version":"v2"}\n', sig_doc, pk1),
-        lambda: ISC.verify_manifest_signature(manifest_raw, sig_doc, pk2),
-        lambda: ISC.verify_manifest_signature(manifest_raw, {**sig_doc, "sig": "00" * 64}, pk1),
-    ):
-        try:
-            bad_fn()
-            raise AssertionError("expected IscOtaError on tampered signature")
-        except ISC.IscOtaError:
-            pass
-
-
 def _build_gpt_disk_with_fragmented_isc(
     path: Path,
     mbox_bytes: bytes,
@@ -88,7 +47,6 @@ def _build_gpt_disk_with_fragmented_isc(
     """
     n_chunk_blocks = len(chunks_bytes) // ISC.BLOCK_SIZE
     blocks = [chunks_bytes[i * ISC.BLOCK_SIZE : (i + 1) * ISC.BLOCK_SIZE] for i in range(n_chunk_blocks)]
-    # Reverse & interleave with fake APFS metadata blocks to prove fragmentation immunity!
     part_pages = [b"NXSB-APFS-FAKE".ljust(ISC.BLOCK_SIZE, b"\xA5")]
     if stale_mbox_bytes:
         part_pages.append(stale_mbox_bytes[: ISC.BLOCK_SIZE])
@@ -127,8 +85,14 @@ def _build_gpt_disk_with_fragmented_isc(
     return path
 
 
-def test_public_ota_pack_and_on_device_pull_preserving_local_identity():
-    """Simulate interactive Wi-Fi OTA flow over HTTP."""
+def test_wifi_recovery_online_pull_and_rollback():
+    """Simulate the boot-menu Wi-Fi Recovery & Updater flow:
+    1. ESP holds v1 kernel + per-machine `.adt` & `.trustcache` + `Updater/{vmlinuz,initramfs,dtb}`.
+    2. Build host serves a privacy-safe v2 OTA release over HTTP (no `.adt`/`.trustcache`).
+    3. Recovery UI pulls delta, preserves local `.adt`/`.trustcache`, rotates `Payloads.prev`,
+       and keeps both `macos-prev` and `x1e-updater` entries in `unixnu.toml`.
+    4. Recovery one-click rollback atomically restores v1 from `Payloads.prev`!
+    """
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
         esp = base / "esp"
@@ -178,6 +142,8 @@ def test_public_ota_pack_and_on_device_pull_preserving_local_identity():
             version_tag="v2026.12.23-ota",
             include_local_sidecars=False,
         )
+        assert not (ota_out / "kc-x1e.macho.adt").exists()
+        assert not (ota_out / "kc-x1e.macho.trustcache").exists()
 
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ota_out))
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -211,20 +177,36 @@ def test_public_ota_pack_and_on_device_pull_preserving_local_identity():
             final_toml = (ux / "unixnu.toml").read_text(encoding="utf-8")
             assert 'id = "macos-prev"' in final_toml
             assert 'id = "x1e-updater"' in final_toml
+
+            preview = UI.render_static_preview(esp_mgr)
+            assert "Snapdragon Hackintosh" in preview
+
+            # Verify Recovery one-click rollback restores v1 cleanly
+            TU.MOD.rollback_esp(
+                esp,
+                config_template=ux / "unixnu.toml",
+                from_backup=None,
+                execute=True,
+                arm_bootnext=False,
+            )
+            assert TU.MOD.sha256_file(ux / "Payloads/kc-x1e.macho") == v1_kc_sha
         finally:
             httpd.shutdown()
             httpd.server_close()
 
 
-def test_closed_loop_isc_mailbox_ota_with_ed25519_owner_lock():
-    """End-to-end simulation of closed-loop in-macOS / SSH remote OTA:
-    1. Generate owner Ed25519 keypair and pin `owner_ed25519.pub` on ESP.
-    2. Stage signed v2 OTA via `remote_ota.py stage --execute` into simulated `/Volumes/iSCBase`.
-    3. Scatter chunks out-of-order inside a GPT disk image (`Apple_APFS_ISC`) alongside a stale old mailbox.
-    4. Run `x1e_updater_ui.py --esp ... --isc-image ... --auto-only` -> verifies signature + SHA-256 + DarwinBoot,
-       atomically updates ESP to v2, rotates v1 to `Payloads.prev`, preserves `.adt`/`.trustcache`, writes
-       `last_applied_ota.json` & `last_mailbox.bin`, and is strictly idempotent on re-run.
-    5. Verify unsigned v3 OTA is rejected cleanly when `owner_ed25519.pub` is pinned, leaving v2 ESP untouched!
+def test_macos_online_closed_loop_isc_update():
+    """End-to-end simulation of in-macOS online update (`remote_ota.py check` + `update`):
+    1. Serve v2 OTA bundle over HTTP (simulating GitHub Release / LAN server).
+    2. Run `remote_ota.py check --lan-url ...` and `remote_ota.py update --lan-url ... --execute`
+       into simulated `/Volumes/iSCBase`.
+    3. Scatter 4 KiB `X1EOTAC1` chunks out-of-order inside a GPT disk image (`Apple_APFS_ISC`)
+       alongside an older stale mailbox block.
+    4. Run `x1e_updater_ui.py --esp ... --isc-image ... --auto-only` -> reassembles chunks,
+       verifies SHA-256 + DarwinBoot preflight, atomically updates ESP to v2, rotates v1 to
+       `Payloads.prev`, preserves `.adt`/`.trustcache`, writes `last_applied_ota.json` &
+       `last_mailbox.bin`, and is strictly idempotent on second boot.
+    5. Verify a corrupted chunk on `iSC` fails SHA-256 verification cleanly without touching ESP!
     """
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
@@ -232,17 +214,12 @@ def test_closed_loop_isc_mailbox_ota_with_ed25519_owner_lock():
         isc_mount = base / "Volumes_iSCBase"
         isc_mount.mkdir(parents=True)
 
-        key_p, pub_p = PUB.generate_owner_keypair(base / "owner_ed25519")
-        _, wrong_pub_p = PUB.generate_owner_keypair(base / "other_ed25519")
-        assert wrong_pub_p.is_file()
-
         efi_v1, cfg_v1 = TU.populate_build_tree(base / "host_v1", tag=b"v1", with_addon=True)
         upd_dir = esp / "EFI" / "UniXNU" / "Updater"
         upd_dir.mkdir(parents=True)
         (upd_dir / "vmlinuz").write_bytes(b"MZ-stub")
         (upd_dir / "initramfs.img").write_bytes(b"initrd-stub")
         (upd_dir / "x1e80100-lenovo-yoga-slim7x.dtb").write_bytes(b"dtb-stub")
-        (upd_dir / "owner_ed25519.pub").write_bytes(pub_p.read_bytes())
 
         assert (
             TU.MOD.main(
@@ -269,36 +246,49 @@ def test_closed_loop_isc_mailbox_ota_with_ed25519_owner_lock():
         orig_adt_sha = TU.MOD.sha256_file(ux / "Payloads/kc-x1e.macho.adt")
         orig_tc_sha = TU.MOD.sha256_file(ux / "Payloads/kc-x1e.macho.trustcache")
 
-        # First arm an older boot-once mailbox so we can prove highest-seq wins over stale APFS blocks
-        assert REM.main(["boot-once", "macos-prev", "--isc-mount", str(isc_mount), "--execute"]) == 0
-        stale_mbox_raw = (isc_mount / ISC.MAILBOX_FILENAME).read_bytes()
-
-        # Stage signed v2 build via `remote_ota.py stage --from-local-build --sign-key ... --execute`
         efi_v2, cfg_v2 = TU.populate_build_tree(base / "host_v2", tag=b"v2", with_addon=True)
-        assert (
-            REM.main(
-                [
-                    "stage",
-                    "--from-local-build",
-                    "--efi-dir",
-                    str(efi_v2),
-                    "--kc-dir",
-                    str(efi_v2),
-                    "--config",
-                    str(cfg_v2),
-                    "--version",
-                    "v2026.12.23-signed",
-                    "--sign-key",
-                    str(key_p),
-                    "--verify-pubkey",
-                    str(pub_p),
-                    "--isc-mount",
-                    str(isc_mount),
-                    "--execute",
-                ]
-            )
-            == 0
+        ota_v2 = base / "ota_v2"
+        PUB.pack_ota_bundle(
+            ota_v2,
+            efi_dir=efi_v2,
+            kc_dir=efi_v2,
+            config_path=cfg_v2,
+            profile="legacy",
+            version_tag="v2026.12.23-online",
+            include_local_sidecars=False,
         )
+
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ota_v2))
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            lan_url = f"http://127.0.0.1:{port}"
+            # 1. Online check (fetches only update-manifest.json)
+            assert REM.main(["check", "--lan-url", lan_url, "--isc-mount", str(isc_mount)]) == 0
+
+            # 2. Arm an older boot-once mailbox first to test highest-seq precedence
+            assert REM.main(["boot-once", "macos-prev", "--isc-mount", str(isc_mount), "--execute"]) == 0
+            stale_mbox_raw = (isc_mount / ISC.MAILBOX_FILENAME).read_bytes()
+
+            # 3. Run macOS online update staging over HTTP into `/Volumes/iSCBase`
+            assert (
+                REM.main(
+                    [
+                        "update",
+                        "--lan-url",
+                        lan_url,
+                        "--isc-mount",
+                        str(isc_mount),
+                        "--execute",
+                    ]
+                )
+                == 0
+            )
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
         mbox_raw = (isc_mount / ISC.MAILBOX_FILENAME).read_bytes()
         chunks_raw = (isc_mount / ISC.PAYLOAD_CHUNKS_FILENAME).read_bytes()
@@ -321,8 +311,7 @@ def test_closed_loop_isc_mailbox_ota_with_ed25519_owner_lock():
 
         applied_doc = json.loads((upd_dir / "last_applied_ota.json").read_text(encoding="utf-8"))
         assert applied_doc["status"] == "ok"
-        assert applied_doc["signature_verified"] is True
-        assert applied_doc["version"] == "v2026.12.23-signed"
+        assert applied_doc["version"] == "v2026.12.23-online"
         c_seq, c_req = ISC.unpack_consumed_state((upd_dir / "last_mailbox.bin").read_bytes())
         assert c_seq == applied_doc["last_seq"]
         assert c_req.hex() == applied_doc["last_request_id"]
@@ -331,12 +320,12 @@ def test_closed_loop_isc_mailbox_ota_with_ed25519_owner_lock():
         handled, _ = UI.maybe_apply_staged_isc_ota(UI.EspMountManager(esp), isc_source=gpt_img)
         assert handled is False
 
-        # Stage UNSIGNED v3 bundle -> must be rejected by ESP's pinned `owner_ed25519.pub`!
+        # Stage v3 and flip 1 byte inside payload chunk data -> SHA-256 check must reject without touching v2 ESP
         efi_v3, cfg_v3 = TU.populate_build_tree(base / "host_v3", tag=b"v3", with_addon=True)
         assert (
             REM.main(
                 [
-                    "stage",
+                    "update",
                     "--from-local-build",
                     "--efi-dir",
                     str(efi_v3),
@@ -345,7 +334,7 @@ def test_closed_loop_isc_mailbox_ota_with_ed25519_owner_lock():
                     "--config",
                     str(cfg_v3),
                     "--version",
-                    "v2026.12.23-unsigned",
+                    "v2026.12.23-corrupt",
                     "--isc-mount",
                     str(isc_mount),
                     "--execute",
@@ -353,21 +342,21 @@ def test_closed_loop_isc_mailbox_ota_with_ed25519_owner_lock():
             )
             == 0
         )
+        corrupted_chunks = bytearray((isc_mount / ISC.PAYLOAD_CHUNKS_FILENAME).read_bytes())
+        corrupted_chunks[ISC.CHUNK_HDR_SIZE + 10] ^= 0xFF
         bad_gpt = _build_gpt_disk_with_fragmented_isc(
-            base / "nvme_unsigned.img",
+            base / "nvme_corrupt.img",
             (isc_mount / ISC.MAILBOX_FILENAME).read_bytes(),
-            (isc_mount / ISC.PAYLOAD_CHUNKS_FILENAME).read_bytes(),
+            bytes(corrupted_chunks),
         )
         rc_bad = UI.main(["--esp", str(esp), "--isc-image", str(bad_gpt), "--auto-only"])
         assert rc_bad == 2
-        # ESP must remain cleanly on v2!
         assert TU.MOD.sha256_file(ux / "Payloads/kc-x1e.macho") == v2_kc_sha
         err_doc = json.loads((upd_dir / "last_applied_ota.json").read_text(encoding="utf-8"))
-        assert err_doc["status"] == "error" and "owner_ed25519.pub" in err_doc["error"]
+        assert err_doc["status"] == "error" and "SHA-256" in err_doc["error"]
 
 
 if __name__ == "__main__":
-    test_ed25519_rfc8032_vectors_and_tamper_rejection()
-    test_public_ota_pack_and_on_device_pull_preserving_local_identity()
-    test_closed_loop_isc_mailbox_ota_with_ed25519_owner_lock()
+    test_wifi_recovery_online_pull_and_rollback()
+    test_macos_online_closed_loop_isc_update()
     print("test_wifi_updater: PASS")

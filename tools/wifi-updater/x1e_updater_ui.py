@@ -204,12 +204,6 @@ class EspMountManager:
                 os.sync()
             self.remount(False)
 
-    def trusted_owner_pubkey(self) -> Optional[bytes]:
-        pub_path = self.updater_dir / "owner_ed25519.pub"
-        if not pub_path.is_file():
-            return None
-        return ISC_MOD.parse_hex_key(pub_path.read_text(encoding="utf-8"), 32, str(pub_path))
-
     def last_applied_ota(self) -> dict:
         return load_json_safe(self.updater_dir / "last_applied_ota.json", {"last_seq": 0, "last_request_id": ""})
 
@@ -294,13 +288,8 @@ def _http_get_bytes(url: str, timeout: float = 20.0) -> bytes:
         return resp.read()
 
 
-def resolve_remote_manifest(
-    sources_cfg: dict,
-    *,
-    trusted_pubkey32: Optional[bytes] = None,
-) -> Tuple[dict, Dict[str, str], str]:
-    """Fetch `update-manifest.json` (and verify `update-manifest.sig` when `trusted_pubkey32` is pinned)
-    from active source (`github` or `lan`).
+def resolve_remote_manifest(sources_cfg: dict) -> Tuple[dict, Dict[str, str], str]:
+    """Fetch `update-manifest.json` from active source (`github` or `lan`).
 
     Returns `(manifest_dict, {asset_name: download_url}, human_source_label)`.
     """
@@ -310,20 +299,7 @@ def resolve_remote_manifest(
         if not base:
             raise RuntimeError("LAN server URL is empty")
         m_url = f"{base}/update-manifest.json"
-        manifest_bytes = _http_get_bytes(m_url)
-        sig_bytes: Optional[bytes] = None
-        try:
-            sig_bytes = _http_get_bytes(f"{base}/update-manifest.sig", timeout=5.0)
-        except Exception:
-            if trusted_pubkey32 is not None:
-                raise RuntimeError(
-                    "ESP 已启用 owner_ed25519.pub 签名锁，但更新源缺少 update-manifest.sig"
-                )
-        if trusted_pubkey32 is not None and sig_bytes is not None:
-            ISC_MOD.verify_manifest_signature(
-                manifest_bytes, json.loads(sig_bytes.decode("utf-8")), trusted_pubkey32
-            )
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        manifest = json.loads(_http_get_bytes(m_url).decode("utf-8"))
         urls = {name: f"{base}/{name}" for name in manifest.get("files", {})}
         return manifest, urls, f"LAN ({base})"
 
@@ -337,15 +313,7 @@ def resolve_remote_manifest(
         raise RuntimeError(
             f"GitHub Release {rel.get('tag_name', '?')} in {repo} has no update-manifest.json asset"
         )
-    manifest_bytes = _http_get_bytes(assets["update-manifest.json"])
-    if trusted_pubkey32 is not None:
-        if "update-manifest.sig" not in assets:
-            raise RuntimeError(
-                f"ESP 已启用 owner_ed25519.pub 签名锁，但 Release {rel.get('tag_name', '?')} 缺少 update-manifest.sig"
-            )
-        sig_doc = json.loads(_http_get_bytes(assets["update-manifest.sig"]).decode("utf-8"))
-        ISC_MOD.verify_manifest_signature(manifest_bytes, sig_doc, trusted_pubkey32)
-    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    manifest = json.loads(_http_get_bytes(assets["update-manifest.json"]).decode("utf-8"))
     urls: Dict[str, str] = {}
     for name in manifest.get("files", {}):
         if name not in assets:
@@ -549,15 +517,10 @@ def maybe_apply_staged_isc_ota(
             raise RuntimeError(f"battery too low ({pct}% without AC) for unattended ESP update")
 
         tar_bytes = ISC_MOD.reassemble_ota_tar_from_isc(src, mbox)
-        trusted_pub = esp.trusted_owner_pubkey()
         with tempfile.TemporaryDirectory(prefix="x1e-isc-ota-") as td:
             work = Path(td)
             raw_dir = work / "extracted"
-            manifest = ISC_MOD.extract_and_verify_ota_tar(
-                tar_bytes,
-                raw_dir,
-                trusted_pubkey32=trusted_pub,
-            )
+            manifest = ISC_MOD.extract_and_verify_ota_tar(tar_bytes, raw_dir)
             efi_stage = work / "efi"
             efi_stage.mkdir(parents=True)
             cfg_stage = work / "unixnu.toml"
@@ -585,7 +548,6 @@ def maybe_apply_staged_isc_ota(
             "version": manifest.get("version", "unknown"),
             "commit": manifest.get("commit", "unknown"),
             "profile": manifest.get("profile", "legacy"),
-            "signature_verified": bool(trusted_pub is not None),
             "applied_utc": ts,
         }
         esp.record_applied_ota_state(record, consumed_mbox=mbox)
@@ -926,10 +888,7 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
                 continue
             try:
                 _draw_progress(stdscr, "正在连接更新源...", "获取 update-manifest.json", 1, 2, 0.0)
-                manifest, urls, src_label = resolve_remote_manifest(
-                    esp.sources_config(),
-                    trusted_pubkey32=esp.trusted_owner_pubkey(),
-                )
+                manifest, urls, src_label = resolve_remote_manifest(esp.sources_config())
                 rows = compute_ota_delta(esp, manifest)
             except (urllib.error.URLError, RuntimeError, ValueError, OSError, ISC_MOD.IscOtaError) as exc:
                 _show_modal(stdscr, "获取更新清单失败", [str(exc)])
