@@ -54,6 +54,15 @@ ESP_HEADROOM_BYTES = 8 * 1024 * 1024
 PREV_ENTRY_ID = "macos-prev"
 PREV_ENTRY_TITLE = "macOS 27 (previous kernel, rollback)"
 PREV_KERNEL_REL = "Payloads.prev/kc-x1e.macho"
+UPDATER_ENTRY_ID = "x1e-updater"
+UPDATER_ENTRY_TITLE = "macOS 27 (Wi-Fi Updater & Recovery)"
+UPDATER_KERNEL_REL = "Updater/vmlinuz"
+UPDATER_INITRD_REL = "Updater/initramfs.img"
+UPDATER_DTB_REL = "Updater/x1e80100-lenovo-yoga-slim7x.dtb"
+UPDATER_LINUX_ARGS = (
+    "rdinit=/init console=tty0 fbcon=font:TER16x32 clk_ignore_unused pd_ignore_unused "
+    "arm64.nopauth iommu.passthrough=0 deferred_probe_timeout=30"
+)
 TXN_FILENAME = ".update-txn.json"
 UNIXNU_LOADER_EFI_PATH = r"\EFI\UniXNU\UniXNU.efi"
 KERNEL_SIDECARS: Tuple[str, ...] = (
@@ -653,11 +662,14 @@ def synthesize_unixnu_toml(
     *,
     preserve_boot: bool,
     has_prev_kernel: bool,
+    has_wifi_updater: bool = False,
     prev_args_override: Optional[str] = None,
     adt_cpus: Optional[int] = None,
 ) -> str:
     tmpl_preamble, tmpl_entries = _split_toml_preamble_and_entries(template_text)
-    tmpl_entries = [e for e in tmpl_entries if e.entry_id != PREV_ENTRY_ID]
+    tmpl_entries = [
+        e for e in tmpl_entries if e.entry_id not in (PREV_ENTRY_ID, UPDATER_ENTRY_ID)
+    ]
     tmpl_ids = {e.entry_id for e in tmpl_entries if e.entry_id}
     tmpl_boot = _extract_boot_settings(template_text)
 
@@ -712,7 +724,7 @@ def synthesize_unixnu_toml(
     custom_entries: List[TomlEntryBlock] = []
     if preserve_boot and inst_entries:
         for ie in inst_entries:
-            if ie.entry_id == PREV_ENTRY_ID:
+            if ie.entry_id in (PREV_ENTRY_ID, UPDATER_ENTRY_ID):
                 continue
             if ie.entry_id and ie.entry_id in tmpl_ids:
                 continue
@@ -752,7 +764,43 @@ def synthesize_unixnu_toml(
             )
         )
 
-    final_entries = [*regular_entries, *custom_entries, *prev_entries, *action_entries]
+    # 4. Synthesize `x1e-updater` entry when On-ESP RAM Wi-Fi Updater & Recovery exists.
+    updater_entries: List[TomlEntryBlock] = []
+    if has_wifi_updater:
+        existing_upd = inst_by_id.get(UPDATER_ENTRY_ID)
+        if existing_upd is not None:
+            updater_entries.append(existing_upd)
+        else:
+            updater_entries.append(
+                TomlEntryBlock(
+                    comments=[
+                        "# On-ESP RAM Linux Wi-Fi Updater & Recovery environment."
+                    ],
+                    lines=[
+                        "[[entry]]",
+                        f'id = "{UPDATER_ENTRY_ID}"',
+                        f'title = "{UPDATER_ENTRY_TITLE}"',
+                        'type = "linux"',
+                        f'path = "{UPDATER_KERNEL_REL}"',
+                        f'initrd = "{UPDATER_INITRD_REL}"',
+                        f'dtb = "{UPDATER_DTB_REL}"',
+                        f'args = "{UPDATER_LINUX_ARGS}"',
+                        "enabled = true",
+                    ],
+                    entry_id=UPDATER_ENTRY_ID,
+                    entry_type="linux",
+                    args=UPDATER_LINUX_ARGS,
+                    enabled=True,
+                )
+            )
+
+    final_entries = [
+        *regular_entries,
+        *custom_entries,
+        *prev_entries,
+        *updater_entries,
+        *action_entries,
+    ]
     valid_default_ids = {e.entry_id for e in final_entries if e.entry_id and e.enabled}
 
     if saved_boot:
@@ -854,6 +902,14 @@ def resolve_kc_dir(efi_dir: Path, profile: str) -> Path:
     if profile in ("26C60", "26C60-control"):
         return ROOT / "build" / "xnu-x1e" / profile / "efi"
     raise UpdateError(f"unknown --kc-profile {profile!r} (expected legacy, 26C60, or 26C60-control)")
+
+
+def wifi_updater_bundle_exists(unixnu_dir: Path) -> bool:
+    """True when `<ESP>/EFI/UniXNU/Updater/` holds `vmlinuz`, `initramfs.img`, and `.dtb`."""
+    return all(
+        (unixnu_dir / rel).is_file() and (unixnu_dir / rel).stat().st_size > 0
+        for rel in (UPDATER_KERNEL_REL, UPDATER_INITRD_REL, UPDATER_DTB_REL)
+    )
 
 
 def coherent_kernel_set_exists(payload_dir: Path) -> bool:
@@ -1113,6 +1169,7 @@ def build_esp_plan(
         installed_toml,
         preserve_boot=not reset_config,
         has_prev_kernel=has_prev_kernel_after,
+        has_wifi_updater=wifi_updater_bundle_exists(dst_dir),
         prev_args_override=prev_args,
         adt_cpus=detected_adt_cpus,
     )
@@ -1501,6 +1558,8 @@ def _backup_directory_verified(
     if src_dir.is_dir():
         for root, dirs, files in os.walk(src_dir):
             root_p = Path(root)
+            if root_p == src_dir:
+                dirs[:] = [d for d in dirs if d != "Updater"]
             if root_p.resolve() == real_bkp or real_bkp in root_p.resolve().parents:
                 dirs[:] = []
                 continue
@@ -1533,6 +1592,8 @@ def _backup_directory_verified(
                     root_p = Path(root)
                     if root_p == esp_root:
                         dirs[:] = [d for d in dirs if d not in skip_top]
+                    if root_p == src_dir:
+                        dirs[:] = [d for d in dirs if d != "Updater"]
                     if root_p.resolve() == real_bkp or real_bkp in root_p.resolve().parents:
                         dirs[:] = []
                         continue
@@ -1568,7 +1629,14 @@ def _backup_directory_verified(
             extra_artifacts.update(gpt_hashes)
         else:
             print(f"Note: no GPT backup, {target_whole_disk} is not readable or has no valid GPT.")
-    if blk_info and blk_info.part_dev:
+    bkp_inside_esp = False
+    if esp_root is not None:
+        try:
+            real_esp = esp_root.resolve()
+            bkp_inside_esp = real_bkp == real_esp or real_esp in real_bkp.parents
+        except OSError:
+            bkp_inside_esp = False
+    if blk_info and blk_info.part_dev and not bkp_inside_esp:
         raw_sha = _capture_raw_esp_partition(blk_info.part_dev, backup_dir / "esp-partition.img")
         if raw_sha:
             extra_artifacts["esp-partition.img"] = raw_sha
@@ -2053,6 +2121,7 @@ def rollback_esp(
                     installed_toml,
                     preserve_boot=True,
                     has_prev_kernel=True,
+                    has_wifi_updater=wifi_updater_bundle_exists(dst_dir),
                     prev_args_override=existing_prev_args,
                     adt_cpus=detected_cpus,
                 )
