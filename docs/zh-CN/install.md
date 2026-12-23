@@ -388,7 +388,7 @@ sudo tools/deploy-esp.sh
    sudo python3 tools/update.py esp --execute
    ```
 
-   执行时工具会先离线核验 PE32+、`MH_FILESET`、ADT / `GpuAddon` 一致性、TrustCache 以及启动参数长度（≤ 1,023 字节），跳过 SHA-256 未变的文件，将旧文件备份到 `build/update-backup/`，把上一套完整可用的内核快照轮转至 `EFI/UniXNU/Payloads.prev/`，保留 `unixnu.toml` 中用户自定义的 `[boot]` `default` / `timeout`，并在 UniXNU 菜单自动维护一条 `macOS 27 (previous kernel, rollback)` 回退启动项。若需切换实验配置可加 `--kc-profile 26C60`。
+   执行时工具会先离线核验 PE32+、`MH_FILESET`、ADT / `GpuAddon` 一致性、TrustCache 以及启动参数长度（≤ 1,023 字节），跳过 SHA-256 未变的文件，写前自动将整个 ESP 文件与主/备 GPT 分区表备份到 `build/update-backup/`，将内核套件（`KC`、ADT、`TrustCache`、`GpuAddon`）与菜单作为同一轮事务更新（中断时保留 `macos-prev` 可启动，重试时复用已校验的 `EFI/UniXNU/Payloads.prev/` 完整回退快照），保留 `unixnu.toml` 中用户自定义的 `[boot]` 设置、未知自定义 `[[entry]]` 条目与机型参数（如 `cpus=10`），并在双 ESP 环境下按目标分区 GUID 与加载器路径精确设置一次性 `BootNext`。若需切换实验配置可加 `--kc-profile 26C60`。
 2. **增量更新 macOS 用户态组件**（覆盖已构建的 `NativeAdrenoMetalV2.bundle`、`X1EAudio.driver`、`x1e-vt-encoderd`、`x1e-bluetool`、`x1e-absentd`、`x1e-dp0d`，在 Yoga 本机或通过 SSH 远程执行）：
 
    ```bash

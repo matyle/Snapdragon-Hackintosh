@@ -411,7 +411,7 @@ For day-to-day updates of the bootloader, kernel collection (`kc-x1e.macho*`), o
    sudo python3 tools/update.py esp --execute
    ```
 
-   Before touching the ESP, the tool validates PE32+, `MH_FILESET`, ADT / `GpuAddon` coherence, TrustCache modules, and boot-args length (≤ 1,023 bytes). It skips SHA-256-identical files, backs up replaced files under `build/update-backup/`, rotates the previous coherent kernel set into `EFI/UniXNU/Payloads.prev/`, preserves custom `[boot]` `default` / `timeout` values in `unixnu.toml`, and maintains a `macOS 27 (previous kernel, rollback)` fallback entry in the UniXNU boot menu. Pass `--kc-profile 26C60` to deploy an alternate KC profile.
+   Before touching the ESP, the tool validates PE32+, `MH_FILESET`, ADT / `GpuAddon` coherence, TrustCache modules, and boot-args length (≤ 1,023 bytes). It skips SHA-256-identical files, backs up the full ESP file tree and primary/backup GPT headers under `build/update-backup/` before writing, updates the kernel bundle (`KC`, ADT, `TrustCache`, `GpuAddon`) and boot menu transactionally (publishing `macos-prev` before replacing live payloads and reusing the verified `EFI/UniXNU/Payloads.prev/` fallback set across interrupted retries), preserves custom `[boot]` settings, unknown user `[[entry]]` blocks, and per-machine parameters (such as `cpus=10`) in `unixnu.toml`, and matches `BootNext` by both target ESP partition GUID and loader path on multi-ESP setups. Pass `--kc-profile 26C60` to deploy an alternate KC profile.
 2. **Incrementally update macOS userland components** (`NativeAdrenoMetalV2.bundle`, `X1EAudio.driver`, `x1e-vt-encoderd`, `x1e-bluetool`, `x1e-absentd`, `x1e-dp0d` — locally on the Yoga or remotely over SSH):
 
    ```bash

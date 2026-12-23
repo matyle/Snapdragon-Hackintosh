@@ -814,14 +814,18 @@ def copy_local_firmware(firmware_sources: Sequence[Path], dst_fw_root: Path) -> 
             continue
         if src.is_dir():
             # Accept either a `/lib/firmware`-shaped dir (`ath12k/...`, `qcom/...`) or backup parent
-            for sub in ("ath12k", "qcom", "qca"):
-                cand = src / sub
-                if cand.is_dir():
-                    shutil.copytree(cand, dst_fw_root / sub, dirs_exist_ok=True)
-                    copied.append(f"{src.name}/{sub}")
-            for reg in ("regulatory.db", "regulatory.db.p7s"):
-                if (src / reg).is_file():
-                    shutil.copy2(src / reg, dst_fw_root / reg)
+            roots = [src]
+            if (src / "lib-firmware").is_dir():
+                roots.append(src / "lib-firmware")
+            for rdir in roots:
+                for sub in ("ath12k", "qcom", "qca"):
+                    cand = rdir / sub
+                    if cand.is_dir():
+                        shutil.copytree(cand, dst_fw_root / sub, dirs_exist_ok=True)
+                        copied.append(f"{rdir.name}/{sub}")
+                for reg in ("regulatory.db", "regulatory.db.p7s"):
+                    if (rdir / reg).is_file():
+                        shutil.copy2(rdir / reg, dst_fw_root / reg)
     return copied
 
 
@@ -830,7 +834,7 @@ def write_installer_scripts(bundle_root: Path) -> None:
     sh_script = bundle_root / "install-wifi-updater.sh"
     sh_script.write_text(
         """#!/usr/bin/env bash
-# Install the On-ESP X1E Wi-Fi Updater & Recovery mode onto the UniXNU ESP/XBOOTLDR partition.
+# Install the On-ESP X1E Wi-Fi Updater & Closed-Loop iSC Mailbox bootloader onto the UniXNU ESP/XBOOTLDR partition.
 # Works automatically on Yoga Linux (`sudo ./install-wifi-updater.sh`) or with an explicit mount (`./install-wifi-updater.sh /mnt/s`).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -866,16 +870,29 @@ if [ -z "$ESP" ] && [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" = "0" ]; then
 fi
 [ -n "$ESP" ] && [ -d "$ESP/EFI/UniXNU" ] || { echo "Usage: sudo $0 [mounted-ESP-with-EFI/UniXNU]" >&2; exit 1; }
 
+if [ -f "$HERE/EFI/UniXNU/UniXNU.efi" ]; then
+  [ -f "$ESP/EFI/UniXNU/UniXNU.efi" ] && cp -f "$ESP/EFI/UniXNU/UniXNU.efi" "$ESP/EFI/UniXNU/UniXNU.prev.efi"
+  cp -f "$HERE/EFI/UniXNU/UniXNU.efi" "$ESP/EFI/UniXNU/UniXNU.efi"
+fi
+if [ -f "$HERE/EFI/UniXNU/Drivers/DarwinBoot.efi" ]; then
+  mkdir -p "$ESP/EFI/UniXNU/Drivers"
+  [ -f "$ESP/EFI/UniXNU/Drivers/DarwinBoot.efi" ] && cp -f "$ESP/EFI/UniXNU/Drivers/DarwinBoot.efi" "$ESP/EFI/UniXNU/Drivers/DarwinBoot.prev.efi"
+  cp -f "$HERE/EFI/UniXNU/Drivers/DarwinBoot.efi" "$ESP/EFI/UniXNU/Drivers/DarwinBoot.efi"
+fi
+
 mkdir -p "$ESP/EFI/UniXNU/Updater"
 cp -f "$HERE/EFI/UniXNU/Updater/vmlinuz" "$ESP/EFI/UniXNU/Updater/vmlinuz"
 cp -f "$HERE/EFI/UniXNU/Updater/initramfs.img" "$ESP/EFI/UniXNU/Updater/initramfs.img"
 cp -f "$HERE/EFI/UniXNU/Updater/x1e80100-lenovo-yoga-slim7x.dtb" "$ESP/EFI/UniXNU/Updater/x1e80100-lenovo-yoga-slim7x.dtb"
+if [ -f "$HERE/EFI/UniXNU/Updater/owner_ed25519.pub" ]; then
+  cp -f "$HERE/EFI/UniXNU/Updater/owner_ed25519.pub" "$ESP/EFI/UniXNU/Updater/owner_ed25519.pub"
+fi
 if [ ! -f "$ESP/EFI/UniXNU/Updater/sources.json" ]; then
   cp -f "$HERE/EFI/UniXNU/Updater/sources.json" "$ESP/EFI/UniXNU/Updater/sources.json"
 fi
 python3 "$HERE/inject_menu_entry.py" "$ESP/EFI/UniXNU/unixnu.toml"
 sync
-echo "Installed X1E Wi-Fi Updater into $ESP/EFI/UniXNU/Updater/ and enabled boot menu entry!"
+echo "Installed X1E Wi-Fi & Closed-Loop Updater into $ESP/EFI/UniXNU/Updater/ and enabled boot menu entry!"
 """,
         encoding="utf-8",
     )
@@ -883,7 +900,7 @@ echo "Installed X1E Wi-Fi Updater into $ESP/EFI/UniXNU/Updater/ and enabled boot
 
     ps_script = bundle_root / "install-wifi-updater.ps1"
     ps_script.write_text(
-        """# Run in Administrator PowerShell on Windows 11 to install X1E Wi-Fi Updater onto the UniXNU partition.
+        """# Run in Administrator PowerShell on Windows 11 to install X1E Wi-Fi & Closed-Loop Updater onto the UniXNU partition.
 param([string]$EspDrive = "")
 $ErrorActionPreference = "Stop"
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -920,11 +937,28 @@ try {
     throw "Could not auto-locate EFI\\UniXNU\\unixnu.toml. Run as Administrator or pass -EspDrive S:"
   }
 
+  if (Test-Path "$Here\\EFI\\UniXNU\\UniXNU.efi") {
+    if (Test-Path "$EspDrive\\EFI\\UniXNU\\UniXNU.efi") {
+      Copy-Item -Force "$EspDrive\\EFI\\UniXNU\\UniXNU.efi" "$EspDrive\\EFI\\UniXNU\\UniXNU.prev.efi"
+    }
+    Copy-Item -Force "$Here\\EFI\\UniXNU\\UniXNU.efi" "$EspDrive\\EFI\\UniXNU\\UniXNU.efi"
+  }
+  if (Test-Path "$Here\\EFI\\UniXNU\\Drivers\\DarwinBoot.efi") {
+    New-Item -ItemType Directory -Force -Path "$EspDrive\\EFI\\UniXNU\\Drivers" | Out-Null
+    if (Test-Path "$EspDrive\\EFI\\UniXNU\\Drivers\\DarwinBoot.efi") {
+      Copy-Item -Force "$EspDrive\\EFI\\UniXNU\\Drivers\\DarwinBoot.efi" "$EspDrive\\EFI\\UniXNU\\Drivers\\DarwinBoot.prev.efi"
+    }
+    Copy-Item -Force "$Here\\EFI\\UniXNU\\Drivers\\DarwinBoot.efi" "$EspDrive\\EFI\\UniXNU\\Drivers\\DarwinBoot.efi"
+  }
+
   $Dst = "$EspDrive\\EFI\\UniXNU\\Updater"
   New-Item -ItemType Directory -Force -Path $Dst | Out-Null
   Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\vmlinuz" "$Dst\\vmlinuz"
   Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\initramfs.img" "$Dst\\initramfs.img"
   Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\x1e80100-lenovo-yoga-slim7x.dtb" "$Dst\\x1e80100-lenovo-yoga-slim7x.dtb"
+  if (Test-Path "$Here\\EFI\\UniXNU\\Updater\\owner_ed25519.pub") {
+    Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\owner_ed25519.pub" "$Dst\\owner_ed25519.pub"
+  }
   if (-not (Test-Path "$Dst\\sources.json")) {
     Copy-Item -Force "$Here\\EFI\\UniXNU\\Updater\\sources.json" "$Dst\\sources.json"
   }
@@ -1001,6 +1035,9 @@ def build_updater_bundle(
     lan_url: str,
     wifi_ssid: Optional[str] = None,
     wifi_psk: Optional[str] = None,
+    unixnu_efi: Optional[Path] = None,
+    darwinboot_efi: Optional[Path] = None,
+    owner_pubkey: Optional[Path] = None,
 ) -> Dict[str, object]:
     print("[1/5] Fetching and verifying pinned Ubuntu arm64 packages...", flush=True)
     k_img_deb = fetch_verified(KERNEL_DEBS[0], cache_dir)
@@ -1158,10 +1195,11 @@ def build_updater_bundle(
             ndir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(notice, ndir / "copyright")
 
-        # Embed our X1E Updater + incremental update engine
+        # Embed our X1E Updater + incremental update + iSC mailbox/Ed25519 engine
         shutil.copy2(ROOT / "tools/update.py", root / "opt/x1e-updater/tools/update.py")
         shutil.copy2(ROOT / "tools/check-bootargs-len.py", root / "opt/x1e-updater/tools/check-bootargs-len.py")
         shutil.copy2(HERE / "x1e_net.py", root / "opt/x1e-updater/tools/wifi-updater/x1e_net.py")
+        shutil.copy2(HERE / "x1e_isc_ota.py", root / "opt/x1e-updater/tools/wifi-updater/x1e_isc_ota.py")
         shutil.copy2(HERE / "x1e_updater_ui.py", root / "opt/x1e-updater/tools/wifi-updater/x1e_updater_ui.py")
         shutil.copy2(ROOT / "config/unixnu.toml", root / "opt/x1e-updater/config/unixnu.toml")
 
@@ -1197,6 +1235,27 @@ def build_updater_bundle(
         (updater_esp / "wifi.json").write_text(wifi_blob, encoding="utf-8")
         os.chmod(updater_esp / "wifi.json", 0o600)
 
+    bundled_unixnu_efi = False
+    if unixnu_efi is not None:
+        raw_ux = unixnu_efi.read_bytes()
+        if raw_ux[:2] != b"MZ":
+            raise RuntimeError(f"{unixnu_efi}: not a PE32+ EFI executable")
+        shutil.copy2(unixnu_efi, out_dir / "EFI" / "UniXNU" / "UniXNU.efi")
+        bundled_unixnu_efi = True
+
+    bundled_darwinboot_efi = False
+    if darwinboot_efi is not None:
+        raw_db = darwinboot_efi.read_bytes()
+        if raw_db[:2] != b"MZ":
+            raise RuntimeError(f"{darwinboot_efi}: not a PE32+ EFI driver")
+        drv_dir = out_dir / "EFI" / "UniXNU" / "Drivers"
+        drv_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(darwinboot_efi, drv_dir / "DarwinBoot.efi")
+        bundled_darwinboot_efi = True
+
+    if owner_pubkey is not None:
+        shutil.copy2(owner_pubkey, updater_esp / "owner_ed25519.pub")
+
     write_installer_scripts(out_dir)
 
     summary = {
@@ -1214,6 +1273,9 @@ def build_updater_bundle(
         "initramfs_entries": nfiles,
         "kernel_modules": len(modules_list),
         "wcn7850_firmware": has_wcn7850,
+        "bundled_mailbox_unixnu_efi": bundled_unixnu_efi,
+        "bundled_darwinboot_efi": bundled_darwinboot_efi,
+        "owner_pubkey_locked": owner_pubkey is not None,
     }
     (out_dir / "BUILD-SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print("\nBuild complete:")
@@ -1237,6 +1299,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--lan-url", default="http://192.168.1.100:8765")
     ap.add_argument("--wifi-ssid", default=None, help="Optional pre-seeded Wi-Fi SSID for auto-connect")
     ap.add_argument("--wifi-psk", default=None, help="Optional pre-seeded Wi-Fi password")
+    ap.add_argument("--unixnu-efi", type=Path, default=None, help="Optional mailbox-enabled UniXNU.efi to bundle")
+    ap.add_argument("--darwinboot-efi", type=Path, default=None, help="Optional DarwinBoot.efi to bundle")
+    ap.add_argument("--owner-pubkey", type=Path, default=None, help="Optional owner_ed25519.pub to pin on ESP")
     args = ap.parse_args(argv)
 
     fw_dirs = list(args.firmware_dir)
@@ -1252,6 +1317,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lan_url=args.lan_url,
         wifi_ssid=args.wifi_ssid,
         wifi_psk=args.wifi_psk,
+        unixnu_efi=args.unixnu_efi,
+        darwinboot_efi=args.darwinboot_efi,
+        owner_pubkey=args.owner_pubkey,
     )
     return 0
 

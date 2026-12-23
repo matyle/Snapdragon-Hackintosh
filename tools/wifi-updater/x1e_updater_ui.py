@@ -54,6 +54,12 @@ NET_MOD = importlib.util.module_from_spec(NET_SPEC)
 sys.modules[NET_SPEC.name] = NET_MOD
 NET_SPEC.loader.exec_module(NET_MOD)
 
+ISC_SPEC = importlib.util.spec_from_file_location("x1e_isc_ota", HERE / "x1e_isc_ota.py")
+assert ISC_SPEC is not None and ISC_SPEC.loader is not None
+ISC_MOD = importlib.util.module_from_spec(ISC_SPEC)
+sys.modules[ISC_SPEC.name] = ISC_MOD
+ISC_SPEC.loader.exec_module(ISC_MOD)
+
 ISC_PART_GUID = uuid.UUID("69646961-6700-11AA-AA11-00306543ECAC")
 EFI_GLOBAL_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 DEFAULT_SOURCES = {
@@ -198,6 +204,35 @@ class EspMountManager:
                 os.sync()
             self.remount(False)
 
+    def trusted_owner_pubkey(self) -> Optional[bytes]:
+        pub_path = self.updater_dir / "owner_ed25519.pub"
+        if not pub_path.is_file():
+            return None
+        return ISC_MOD.parse_hex_key(pub_path.read_text(encoding="utf-8"), 32, str(pub_path))
+
+    def last_applied_ota(self) -> dict:
+        return load_json_safe(self.updater_dir / "last_applied_ota.json", {"last_seq": 0, "last_request_id": ""})
+
+    def record_applied_ota_state(self, record: dict, consumed_mbox: Optional[ISC_MOD.IscMailbox] = None) -> None:
+        self.remount(True)
+        try:
+            blob = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            UPDATE_MOD.atomic_write_verified(self.updater_dir / "last_applied_ota.json", blob)
+            if consumed_mbox is not None:
+                c_path = self.updater_dir / "last_mailbox.bin"
+                prev_seq = 0
+                if c_path.is_file():
+                    prev_seq, _ = ISC_MOD.unpack_consumed_state(c_path.read_bytes())
+                if consumed_mbox.seq >= prev_seq:
+                    UPDATE_MOD.atomic_write_verified(
+                        c_path,
+                        ISC_MOD.pack_consumed_state(consumed_mbox.seq, consumed_mbox.request_id),
+                    )
+        finally:
+            if hasattr(os, "sync"):
+                os.sync()
+            self.remount(False)
+
 
 def discover_esp_partition(mountpoint: Path = Path("/run/esp")) -> EspMountManager:
     if (mountpoint / "EFI" / "UniXNU").is_dir():
@@ -259,8 +294,13 @@ def _http_get_bytes(url: str, timeout: float = 20.0) -> bytes:
         return resp.read()
 
 
-def resolve_remote_manifest(sources_cfg: dict) -> Tuple[dict, Dict[str, str], str]:
-    """Fetch `update-manifest.json` from active source (`github` or `lan`).
+def resolve_remote_manifest(
+    sources_cfg: dict,
+    *,
+    trusted_pubkey32: Optional[bytes] = None,
+) -> Tuple[dict, Dict[str, str], str]:
+    """Fetch `update-manifest.json` (and verify `update-manifest.sig` when `trusted_pubkey32` is pinned)
+    from active source (`github` or `lan`).
 
     Returns `(manifest_dict, {asset_name: download_url}, human_source_label)`.
     """
@@ -270,7 +310,20 @@ def resolve_remote_manifest(sources_cfg: dict) -> Tuple[dict, Dict[str, str], st
         if not base:
             raise RuntimeError("LAN server URL is empty")
         m_url = f"{base}/update-manifest.json"
-        manifest = json.loads(_http_get_bytes(m_url).decode("utf-8"))
+        manifest_bytes = _http_get_bytes(m_url)
+        sig_bytes: Optional[bytes] = None
+        try:
+            sig_bytes = _http_get_bytes(f"{base}/update-manifest.sig", timeout=5.0)
+        except Exception:
+            if trusted_pubkey32 is not None:
+                raise RuntimeError(
+                    "ESP 已启用 owner_ed25519.pub 签名锁，但更新源缺少 update-manifest.sig"
+                )
+        if trusted_pubkey32 is not None and sig_bytes is not None:
+            ISC_MOD.verify_manifest_signature(
+                manifest_bytes, json.loads(sig_bytes.decode("utf-8")), trusted_pubkey32
+            )
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
         urls = {name: f"{base}/{name}" for name in manifest.get("files", {})}
         return manifest, urls, f"LAN ({base})"
 
@@ -284,7 +337,15 @@ def resolve_remote_manifest(sources_cfg: dict) -> Tuple[dict, Dict[str, str], st
         raise RuntimeError(
             f"GitHub Release {rel.get('tag_name', '?')} in {repo} has no update-manifest.json asset"
         )
-    manifest = json.loads(_http_get_bytes(assets["update-manifest.json"]).decode("utf-8"))
+    manifest_bytes = _http_get_bytes(assets["update-manifest.json"])
+    if trusted_pubkey32 is not None:
+        if "update-manifest.sig" not in assets:
+            raise RuntimeError(
+                f"ESP 已启用 owner_ed25519.pub 签名锁，但 Release {rel.get('tag_name', '?')} 缺少 update-manifest.sig"
+            )
+        sig_doc = json.loads(_http_get_bytes(assets["update-manifest.sig"]).decode("utf-8"))
+        ISC_MOD.verify_manifest_signature(manifest_bytes, sig_doc, trusted_pubkey32)
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
     urls: Dict[str, str] = {}
     for name in manifest.get("files", {}):
         if name not in assets:
@@ -325,6 +386,55 @@ def compute_ota_delta(esp: EspMountManager, manifest: dict) -> List[dict]:
     return rows
 
 
+def apply_staged_manifest_dir_to_esp(
+    esp: EspMountManager,
+    efi_stage: Path,
+    cfg_stage: Path,
+    manifest: dict,
+) -> UPDATE_MOD.EspUpdatePlan:
+    """Complete missing local sidecars (`.adt`/`.trustcache`), run full DarwinBoot preflight,
+    and atomically apply `efi_stage` + `cfg_stage` onto `esp`.
+    """
+    ux = esp.unixnu_dir
+    for local_sidecar in ("kc-x1e.macho.adt", "kc-x1e.macho.trustcache"):
+        staged_sc = efi_stage / local_sidecar
+        if not staged_sc.is_file():
+            installed_sc = ux / "Payloads" / local_sidecar
+            if not installed_sc.is_file():
+                raise RuntimeError(
+                    f"ESP 上缺少本机 {local_sidecar}，无法在不带私有文件的公开更新包上完成拼装"
+                )
+            shutil.copy2(installed_sc, staged_sc)
+
+    if not cfg_stage.is_file():
+        installed_cfg = ux / "unixnu.toml"
+        if installed_cfg.is_file():
+            shutil.copy2(installed_cfg, cfg_stage)
+        else:
+            shutil.copy2(ROOT / "config" / "unixnu.toml", cfg_stage)
+
+    local_env = esp.updater_dir / "machine.env"
+    plan = UPDATE_MOD.build_esp_plan(
+        esp.path,
+        efi_dir=efi_stage,
+        kc_dir=efi_stage,
+        config_path=cfg_stage,
+        machine_env_path=local_env,
+        profile=manifest.get("profile", "legacy"),
+        reset_config=False,
+    )
+
+    esp.remount(True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="x1e-esp-bkp-") as bkp_td:
+            UPDATE_MOD.execute_esp_plan(plan, backup_root=Path(bkp_td), arm_bootnext=False)
+    finally:
+        if hasattr(os, "sync"):
+            os.sync()
+        esp.remount(False)
+    return plan
+
+
 def download_and_apply_ota(
     esp: EspMountManager,
     manifest: dict,
@@ -341,7 +451,6 @@ def download_and_apply_ota(
         efi_stage.mkdir(parents=True)
         cfg_stage = stage_dir / "unixnu.toml"
 
-        # Map ESP relative path -> expected staging filename for `build_esp_plan`
         stage_targets = {
             "UniXNU.efi": efi_stage / "UniXNU.efi",
             "Drivers/DarwinBoot.efi": efi_stage / "DarwinBoot.efi",
@@ -362,11 +471,9 @@ def download_and_apply_ota(
                 continue
             live_file = ux / esp_rel
             if live_file.is_file() and UPDATE_MOD.sha256_file(live_file) == want_sha:
-                # Already on ESP with matching SHA-256 -> zero network download!
                 shutil.copy2(live_file, dst)
                 continue
 
-            # Stream download with live progress + SHA-256 check
             url = urls[asset_name]
             req = urllib.request.Request(url, headers={"User-Agent": "X1E-RAM-Updater/1.0"})
             h = hashlib.sha256()
@@ -388,44 +495,127 @@ def download_and_apply_ota(
                     f"{asset_name} 下载校验失败 (expected {want_sha[:12]}, got {h.hexdigest()[:12]})"
                 )
 
-        # Preserve machine-local `.adt` and `.trustcache` from installed ESP when omitted by public Releases!
-        for local_sidecar in ("kc-x1e.macho.adt", "kc-x1e.macho.trustcache"):
-            staged_sc = efi_stage / local_sidecar
-            if not staged_sc.is_file():
-                installed_sc = ux / "Payloads" / local_sidecar
-                if not installed_sc.is_file():
-                    raise RuntimeError(
-                        f"ESP 上缺少本机 {local_sidecar}，无法在不带私有文件的公开更新包上完成拼装"
-                    )
-                shutil.copy2(installed_sc, staged_sc)
+        return apply_staged_manifest_dir_to_esp(esp, efi_stage, cfg_stage, manifest)
 
-        if not cfg_stage.is_file():
-            installed_cfg = ux / "unixnu.toml"
-            if installed_cfg.is_file():
-                shutil.copy2(installed_cfg, cfg_stage)
-            else:
-                shutil.copy2(ROOT / "config" / "unixnu.toml", cfg_stage)
 
-        local_env = esp.updater_dir / "machine.env"
-        plan = UPDATE_MOD.build_esp_plan(
-            esp.path,
-            efi_dir=efi_stage,
-            kc_dir=efi_stage,
-            config_path=cfg_stage,
-            machine_env_path=local_env,
-            profile=manifest.get("profile", "legacy"),
-            reset_config=False,
-        )
-
-        esp.remount(True)
+def discover_isc_source_on_linux() -> Optional[Path]:
+    for cand in ("/dev/nvme0n1", "/dev/nvme1n1", "/dev/sda"):
+        p = Path(cand)
+        if not p.exists():
+            continue
         try:
-            with tempfile.TemporaryDirectory(prefix="x1e-esp-bkp-") as bkp_td:
-                UPDATE_MOD.execute_esp_plan(plan, backup_root=Path(bkp_td), arm_bootnext=False)
-        finally:
-            if hasattr(os, "sync"):
-                os.sync()
-            esp.remount(False)
-        return plan
+            ISC_MOD.locate_isc_byte_range(p)
+            return p
+        except Exception:
+            continue
+    return None
+
+
+def maybe_apply_staged_isc_ota(
+    esp: EspMountManager,
+    isc_source: Optional[Path] = None,
+) -> Tuple[bool, Optional[dict]]:
+    """Unattended closed-loop OTA applier triggered when macOS staged `X1EMBOX1` (`mode=2`) on iSC.
+
+    Returns `(handled, result_record)`. When `handled` is True, `main()` immediately arms
+    one-shot `BootNext` and reboots back into macOS (even on error, after recording the failure
+    in `Updater/last_applied_ota.json`, so remote SSH sessions never hang at an interactive screen).
+    """
+    src = isc_source if isc_source is not None else discover_isc_source_on_linux()
+    if src is None or not src.exists():
+        return False, None
+
+    try:
+        mbox = ISC_MOD.scan_isc_best_mailbox(src)
+    except Exception:
+        return False, None
+
+    if mbox is None or mbox.mode != ISC_MOD.MBOX_MODE_APPLY_OTA_ONCE:
+        return False, None
+
+    prev = esp.last_applied_ota()
+    if mbox.seq <= int(prev.get("last_seq", 0)) or mbox.request_id_hex == prev.get("last_request_id", ""):
+        return False, None
+
+    print(
+        f"[X1E Auto-OTA] Detected unapplied iSC OTA mailbox seq={mbox.seq} "
+        f"req={mbox.request_id_hex[:12]} ({mbox.total_bytes / (1024 * 1024):.2f} MiB, {mbox.total_chunks} chunks)...",
+        flush=True,
+    )
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        pct, ac = read_battery_status()
+        if pct is not None and pct < 15 and not ac:
+            raise RuntimeError(f"battery too low ({pct}% without AC) for unattended ESP update")
+
+        tar_bytes = ISC_MOD.reassemble_ota_tar_from_isc(src, mbox)
+        trusted_pub = esp.trusted_owner_pubkey()
+        with tempfile.TemporaryDirectory(prefix="x1e-isc-ota-") as td:
+            work = Path(td)
+            raw_dir = work / "extracted"
+            manifest = ISC_MOD.extract_and_verify_ota_tar(
+                tar_bytes,
+                raw_dir,
+                trusted_pubkey32=trusted_pub,
+            )
+            efi_stage = work / "efi"
+            efi_stage.mkdir(parents=True)
+            cfg_stage = work / "unixnu.toml"
+            stage_targets = {
+                "UniXNU.efi": efi_stage / "UniXNU.efi",
+                "Drivers/DarwinBoot.efi": efi_stage / "DarwinBoot.efi",
+                "Payloads/kc-x1e.macho": efi_stage / "kc-x1e.macho",
+                "Payloads/kc-x1e.macho.adt": efi_stage / "kc-x1e.macho.adt",
+                "Payloads/kc-x1e.macho.trustcache": efi_stage / "kc-x1e.macho.trustcache",
+                "Payloads/kc-x1e.macho.gpuaddon": efi_stage / "kc-x1e.macho.gpuaddon",
+                "unixnu.toml": cfg_stage,
+            }
+            for asset_name, meta in manifest.get("files", {}).items():
+                dst = stage_targets.get(meta["esp_rel"])
+                if dst is not None:
+                    shutil.copy2(raw_dir / asset_name, dst)
+
+            apply_staged_manifest_dir_to_esp(esp, efi_stage, cfg_stage, manifest)
+
+        record = {
+            "status": "ok",
+            "last_seq": mbox.seq,
+            "last_request_id": mbox.request_id_hex,
+            "payload_sha256": mbox.payload_sha256_hex,
+            "version": manifest.get("version", "unknown"),
+            "commit": manifest.get("commit", "unknown"),
+            "profile": manifest.get("profile", "legacy"),
+            "signature_verified": bool(trusted_pub is not None),
+            "applied_utc": ts,
+        }
+        esp.record_applied_ota_state(record, consumed_mbox=mbox)
+        print(
+            f"[X1E Auto-OTA] Successfully applied OTA {record['version']} ({record['commit']}); rebooting to macOS...",
+            flush=True,
+        )
+    except Exception as exc:
+        record = {
+            "status": "error",
+            "last_seq": mbox.seq,
+            "last_request_id": mbox.request_id_hex,
+            "payload_sha256": mbox.payload_sha256_hex,
+            "error": str(exc),
+            "failed_utc": ts,
+        }
+        try:
+            esp.record_applied_ota_state(record, consumed_mbox=mbox)
+        except Exception:
+            pass
+        print(f"[X1E Auto-OTA] ERROR: {exc} (ESP kept intact; rebooting back to macOS)", file=sys.stderr, flush=True)
+
+    try:
+        arm_efivar_bootnext_unixnu()
+    except Exception:
+        try:
+            UPDATE_MOD.arm_linux_bootnext(esp.path)
+        except Exception:
+            pass
+    return True, record
 
 
 # ---------------------------------------------------------------------------
@@ -736,9 +926,12 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
                 continue
             try:
                 _draw_progress(stdscr, "正在连接更新源...", "获取 update-manifest.json", 1, 2, 0.0)
-                manifest, urls, src_label = resolve_remote_manifest(esp.sources_config())
+                manifest, urls, src_label = resolve_remote_manifest(
+                    esp.sources_config(),
+                    trusted_pubkey32=esp.trusted_owner_pubkey(),
+                )
                 rows = compute_ota_delta(esp, manifest)
-            except (urllib.error.URLError, RuntimeError, ValueError, OSError) as exc:
+            except (urllib.error.URLError, RuntimeError, ValueError, OSError, ISC_MOD.IscOtaError) as exc:
                 _show_modal(stdscr, "获取更新清单失败", [str(exc)])
                 continue
 
@@ -915,6 +1108,8 @@ def render_static_preview(esp: EspMountManager) -> str:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--esp", type=Path, help="Explicit mounted ESP path (auto-discovered in RAM Linux)")
+    ap.add_argument("--isc-image", type=Path, default=None, help="Optional iSC partition/disk image for staged OTA")
+    ap.add_argument("--auto-only", action="store_true", help="Check & apply staged iSC OTA once and exit without TUI")
     ap.add_argument("--render-preview", action="store_true", help="Print main dashboard layout and exit")
     args = ap.parse_args(argv)
 
@@ -923,10 +1118,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(render_static_preview(esp), end="")
         return 0
 
-    next_action = curses.wrapper(run_curses_ui, esp)
+    handled, record = maybe_apply_staged_isc_ota(esp, isc_source=args.isc_image)
+    if args.auto_only:
+        if handled and record and record.get("status") != "ok":
+            return 2
+        return 0
+
+    if handled:
+        next_action = "reboot"
+    else:
+        next_action = curses.wrapper(run_curses_ui, esp)
+
     if hasattr(os, "sync"):
         os.sync()
-    if platform.system() == "Linux" and os.getpid() == 1 or os.environ.get("X1E_RAM_UPDATER") == "1":
+    if (platform.system() == "Linux" and os.getpid() == 1) or os.environ.get("X1E_RAM_UPDATER") == "1":
         cmd = ["poweroff", "-f"] if next_action == "poweroff" else ["reboot", "-f"]
         subprocess.run(cmd, check=False)
     return 0

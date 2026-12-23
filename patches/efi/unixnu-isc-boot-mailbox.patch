@@ -1,0 +1,386 @@
+diff --git a/UniXNUPkg/Library/UniXNULib/Internal.h b/UniXNUPkg/Library/UniXNULib/Internal.h
+index e3a1220..663c377 100644
+--- a/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -666,4 +666,10 @@ UniXNUMenuConfirm (
+   OUT UINTN      *Choice
+   );
+ 
++BOOLEAN
++UniXNUConsumeIscMailbox (
++  IN  UNIXNU_CONFIG  *Config,
++  OUT UINTN          *OutEntryIndex
++  );
++
+ #endif
+diff --git a/UniXNUPkg/Library/UniXNULib/Mailbox.c b/UniXNUPkg/Library/UniXNULib/Mailbox.c
+new file mode 100644
+index 0000000..907bf26
+--- /dev/null
++++ b/UniXNUPkg/Library/UniXNULib/Mailbox.c
+@@ -0,0 +1,327 @@
++/** @file
++  One-shot iSC boot mailbox reader for hands-free macOS remote OTA and OS switch.
++
++  Scans the Apple_APFS_ISC GPT partition (69646961-6700-11AA-AA11-00306543ECAC)
++   strictly read-only for the highest-sequence 4 KiB `X1EMBOX1` request block.
++  Before booting the requested entry, records `(Seq, RequestId)` into
++  `\EFI\UniXNU\Updater\last_mailbox.bin` on UniXNU's own FAT32 volume so
++  each request executes at most once and never writes to APFS/iSC blocks.
++
++  Copyright (c) 2026, Snapdragon-Hackintosh contributors.
++  SPDX-License-Identifier: MIT
++**/
++
++#include "Internal.h"
++
++#include <Protocol/BlockIo.h>
++#include <Protocol/PartitionInfo.h>
++
++#define X1E_MBOX_BLOCK_SIZE   4096U
++#define X1E_MBOX_SCAN_PAGES   256U   // 1 MiB page-aligned DMA read window
++#define X1E_ISC_MAX_BYTES     (2ULL * 1024ULL * 1024ULL * 1024ULL)
++
++#pragma pack(push, 1)
++typedef struct {
++  CHAR8   Magic[8];          // "X1EMBOX1"
++  UINT32  Version;           // 1
++  UINT32  HeaderCrc32;       // IEEE CRC32 over 4096B block with HeaderCrc32 = 0
++  UINT64  Seq;               // Strictly monotonic timestamp/sequence
++  UINT8   RequestId[16];     // Random 128-bit request nonce
++  UINT32  Mode;              // 1 = boot-once, 2 = apply-staged-ota-once
++  UINT32  TotalChunks;
++  UINT64  TotalBytes;
++  UINT8   PayloadSha256[32];
++  CHAR8   TargetEntryId[64]; // NUL-terminated entry id (e.g. "x1e-updater")
++} UNIXNU_ISC_MAILBOX;
++
++typedef struct {
++  UINT64  ConsumedSeq;
++  UINT8   ConsumedRequestId[16];
++} UNIXNU_ISC_CONSUMED;
++#pragma pack(pop)
++
++STATIC EFI_GUID mAppleApfsIscGuid = {
++  0x69646961, 0x6700, 0x11AA, { 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC }
++};
++
++STATIC
++VOID
++ReadConsumedState (
++  IN  EFI_HANDLE           Volume,
++  OUT UNIXNU_ISC_CONSUMED  *State
++  )
++{
++  VOID   *Data;
++  UINTN  Size;
++
++  ZeroMem (State, sizeof (*State));
++  if (!EFI_ERROR (UniXNUReadFile (Volume, L"\\EFI\\UniXNU\\Updater\\last_mailbox.bin", &Data, &Size))) {
++    if (Size >= sizeof (*State)) {
++      CopyMem (State, Data, sizeof (*State));
++    }
++    FreePool (Data);
++  }
++}
++
++STATIC
++EFI_STATUS
++WriteConsumedState (
++  IN EFI_HANDLE                 Volume,
++  IN CONST UNIXNU_ISC_CONSUMED  *State
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *Dir;
++  EFI_FILE_PROTOCOL                *File;
++  UINTN                            WriteSize;
++
++  if (Volume == NULL) {
++    return EFI_NOT_FOUND;
++  }
++
++  Status = gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = Fs->OpenVolume (Fs, &Root);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Dir = NULL;
++  Status = Root->Open (
++                   Root,
++                   &Dir,
++                   L"\\EFI",
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
++                   EFI_FILE_DIRECTORY
++                   );
++  if (!EFI_ERROR (Status) && (Dir != NULL)) {
++    Dir->Close (Dir);
++  }
++
++  Dir = NULL;
++  Status = Root->Open (
++                   Root,
++                   &Dir,
++                   L"\\EFI\\UniXNU",
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
++                   EFI_FILE_DIRECTORY
++                   );
++  if (!EFI_ERROR (Status) && (Dir != NULL)) {
++    Dir->Close (Dir);
++  }
++
++  Dir = NULL;
++  Status = Root->Open (
++                   Root,
++                   &Dir,
++                   L"\\EFI\\UniXNU\\Updater",
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
++                   EFI_FILE_DIRECTORY
++                   );
++  if (EFI_ERROR (Status)) {
++    Root->Close (Root);
++    return Status;
++  }
++  Dir->Close (Dir);
++
++  File = NULL;
++  Status = Root->Open (
++                   Root,
++                   &File,
++                   L"\\EFI\\UniXNU\\Updater\\last_mailbox.bin",
++                   EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
++                   0
++                   );
++  Root->Close (Root);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  (VOID)File->SetPosition (File, 0);
++  WriteSize = sizeof (*State);
++  Status    = File->Write (File, &WriteSize, (VOID *)State);
++  if (!EFI_ERROR (Status) && (WriteSize != sizeof (*State))) {
++    Status = EFI_DEVICE_ERROR;
++  }
++  if (!EFI_ERROR (Status)) {
++    Status = File->Flush (File);
++  }
++  File->Close (File);
++  return Status;
++}
++
++STATIC
++BOOLEAN
++ScanPartitionForBestMailbox (
++  IN  EFI_BLOCK_IO_PROTOCOL  *BlockIo,
++  OUT UNIXNU_ISC_MAILBOX     *BestOut
++  )
++{
++  UINT32              BlockSize;
++  UINT64              TotalBytes;
++  UINT8               *ChunkBuf;
++  UINT8               Scratch[X1E_MBOX_BLOCK_SIZE];
++  UINTN               ChunkCap;
++  UINT64              ByteOffset;
++  BOOLEAN             Found;
++  UINT64              BestSeq;
++  UNIXNU_ISC_MAILBOX  *Cand;
++  UINT32              SavedCrc;
++  UINT32              CalcCrc;
++  UINTN               Pos;
++  UINTN               ReadBytes;
++  EFI_LBA             Lba;
++
++  if ((BlockIo == NULL) || (BlockIo->Media == NULL) || !BlockIo->Media->MediaPresent) {
++    return FALSE;
++  }
++
++  BlockSize = BlockIo->Media->BlockSize;
++  if ((BlockSize == 0) || (BlockSize > X1E_MBOX_BLOCK_SIZE) || ((X1E_MBOX_BLOCK_SIZE % BlockSize) != 0)) {
++    return FALSE;
++  }
++
++  TotalBytes = MultU64x32 (BlockIo->Media->LastBlock + 1, BlockSize);
++  if ((TotalBytes < X1E_MBOX_BLOCK_SIZE) || (TotalBytes > X1E_ISC_MAX_BYTES)) {
++    return FALSE;
++  }
++
++  ChunkBuf = AllocatePages (X1E_MBOX_SCAN_PAGES);
++  if (ChunkBuf == NULL) {
++    return FALSE;
++  }
++
++  ChunkCap   = EFI_PAGES_TO_SIZE (X1E_MBOX_SCAN_PAGES);
++  ByteOffset = 0;
++  Found      = FALSE;
++  BestSeq    = 0;
++
++  while (ByteOffset + X1E_MBOX_BLOCK_SIZE <= TotalBytes) {
++    ReadBytes = ChunkCap;
++    if (TotalBytes - ByteOffset < (UINT64)ReadBytes) {
++      ReadBytes = (UINTN)((TotalBytes - ByteOffset) & ~(UINT64)(X1E_MBOX_BLOCK_SIZE - 1));
++    }
++    if (ReadBytes < X1E_MBOX_BLOCK_SIZE) {
++      break;
++    }
++
++    Lba = DivU64x32 (ByteOffset, BlockSize);
++    if (EFI_ERROR (BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, Lba, ReadBytes, ChunkBuf))) {
++      break;
++    }
++
++    for (Pos = 0; Pos + X1E_MBOX_BLOCK_SIZE <= ReadBytes; Pos += X1E_MBOX_BLOCK_SIZE) {
++      if (CompareMem (ChunkBuf + Pos, "X1EMBOX1", 8) != 0) {
++        continue;
++      }
++
++      Cand = (UNIXNU_ISC_MAILBOX *)(ChunkBuf + Pos);
++      if ((Cand->Version != 1) || (Cand->Seq == 0) || (Found && (Cand->Seq <= BestSeq))) {
++        continue;
++      }
++
++      SavedCrc = Cand->HeaderCrc32;
++      CopyMem (Scratch, ChunkBuf + Pos, X1E_MBOX_BLOCK_SIZE);
++      ((UNIXNU_ISC_MAILBOX *)Scratch)->HeaderCrc32 = 0;
++      CalcCrc = 0;
++      if (EFI_ERROR (gBS->CalculateCrc32 (Scratch, X1E_MBOX_BLOCK_SIZE, &CalcCrc)) || (CalcCrc != SavedCrc)) {
++        continue;
++      }
++
++      CopyMem (BestOut, Cand, sizeof (*BestOut));
++      BestOut->TargetEntryId[sizeof (BestOut->TargetEntryId) - 1] = '\0';
++      BestSeq = BestOut->Seq;
++      Found   = TRUE;
++    }
++
++    ByteOffset += ReadBytes;
++  }
++
++  FreePages (ChunkBuf, X1E_MBOX_SCAN_PAGES);
++  return Found;
++}
++
++BOOLEAN
++UniXNUConsumeIscMailbox (
++  IN  UNIXNU_CONFIG  *Config,
++  OUT UINTN          *OutEntryIndex
++  )
++{
++  EFI_STATUS                   Status;
++  EFI_HANDLE                   *Handles;
++  UINTN                        Count;
++  UINTN                        Idx;
++  EFI_PARTITION_INFO_PROTOCOL  *PartInfo;
++  EFI_BLOCK_IO_PROTOCOL        *BlockIo;
++  UNIXNU_ISC_CONSUMED          Consumed;
++  UNIXNU_ISC_CONSUMED          NextConsumed;
++  UNIXNU_ISC_MAILBOX           Cand;
++  UNIXNU_ISC_MAILBOX           Best;
++  BOOLEAN                      HaveBest;
++
++  if ((Config == NULL) || (OutEntryIndex == NULL) || (Config->Volume == NULL) || (Config->EntryCount == 0)) {
++    return FALSE;
++  }
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status) || (Handles == NULL)) {
++    return FALSE;
++  }
++
++  HaveBest = FALSE;
++  ZeroMem (&Best, sizeof (Best));
++
++  for (Idx = 0; Idx < Count; Idx++) {
++    Status = gBS->HandleProtocol (Handles[Idx], &gEfiPartitionInfoProtocolGuid, (VOID **)&PartInfo);
++    if (EFI_ERROR (Status) || (PartInfo->Type != PARTITION_TYPE_GPT)) {
++      continue;
++    }
++    if (!CompareGuid (&PartInfo->Info.Gpt.PartitionTypeGUID, &mAppleApfsIscGuid)) {
++      continue;
++    }
++    Status = gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++    if (ScanPartitionForBestMailbox (BlockIo, &Cand)) {
++      if (!HaveBest || (Cand.Seq > Best.Seq)) {
++        Best     = Cand;
++        HaveBest = TRUE;
++      }
++    }
++  }
++
++  FreePool (Handles);
++  if (!HaveBest) {
++    return FALSE;
++  }
++
++  ReadConsumedState (Config->Volume, &Consumed);
++  if ((Best.Seq <= Consumed.ConsumedSeq) ||
++      (CompareMem (Best.RequestId, Consumed.ConsumedRequestId, sizeof (Best.RequestId)) == 0))
++  {
++    return FALSE;
++  }
++
++  for (Idx = 0; Idx < Config->EntryCount; Idx++) {
++    if ((Config->Entries[Idx].Id != NULL) && (AsciiStrCmp (Config->Entries[Idx].Id, Best.TargetEntryId) == 0)) {
++      NextConsumed.ConsumedSeq = Best.Seq;
++      CopyMem (NextConsumed.ConsumedRequestId, Best.RequestId, sizeof (Best.RequestId));
++      Status = WriteConsumedState (Config->Volume, &NextConsumed);
++      if (EFI_ERROR (Status)) {
++        UniXNULog ("mailbox: failed recording consumed state on ESP (%r); ignoring mailbox", Status);
++        return FALSE;
++      }
++      *OutEntryIndex = Idx;
++      return TRUE;
++    }
++  }
++
++  UniXNULog ("mailbox: requested entry '%a' not found in config", Best.TargetEntryId);
++  return FALSE;
++}
+diff --git a/UniXNUPkg/Library/UniXNULib/Main.c b/UniXNUPkg/Library/UniXNULib/Main.c
+index c54a57a..2057749 100644
+--- a/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -106,6 +106,21 @@ UniXNURun (
+   UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
+   UniXNUInjectAcpi (&Config, &Stats);
+ 
++  //
++  // Check one-shot iSC boot mailbox (armed from macOS for hands-free OTA or OS switch).
++  // Consumed state is flushed to ESP before booting so an interrupted boot never loops.
++  //
++  if (UniXNUConsumeIscMailbox (&Config, &Index)) {
++    BootCopy = Config.Entries[Index];
++    UniXNULog ("mailbox: one-shot boot into entry '%a'", (BootCopy.Id != NULL) ? BootCopy.Id : "?");
++    Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
++    if ((BootCopy.Type == UniXNUEntryAction) && (BootCopy.Action == UniXNUActionExit)) {
++      return EFI_SUCCESS;
++    }
++    UniXNULog ("mailbox: entry '%a' returned %r; falling back to menu", (BootCopy.Id != NULL) ? BootCopy.Id : "?", Status);
++    gBS->SetWatchdogTimer (0, 0, 0, NULL);
++  }
++
+   UniXNUUiInit (&Config, &Ui);
+ 
+   UnicodeSPrint (
+diff --git a/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 2128590..bfa5818 100644
+--- a/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -22,6 +22,7 @@
+   Inject.c
+   Kext.c
+   Logo.c
++  Mailbox.c
+   Main.c
+   Menu.c
+   Slice.c
