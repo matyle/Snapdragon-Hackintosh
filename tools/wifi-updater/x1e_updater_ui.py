@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -883,6 +884,7 @@ def maybe_apply_staged_isc_ota(
             "last_request_id": mbox.request_id_hex,
             "payload_sha256": mbox.payload_sha256_hex,
             "error": str(exc),
+            "traceback": traceback.format_exc()[-1500:],
             "failed_utc": ts,
         }
         try:

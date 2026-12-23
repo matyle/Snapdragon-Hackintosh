@@ -524,6 +524,7 @@ def stage_ota_tar_to_isc_dir(
         "total_chunks": mbox.total_chunks,
         "total_bytes": mbox.total_bytes,
         "payload_sha256": mbox.payload_sha256_hex,
+        "staged_epoch": int(time.time()),
         "staged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         **(meta_extra or {}),
     }
@@ -531,6 +532,8 @@ def stage_ota_tar_to_isc_dir(
         wdir / STAGE_META_FILENAME,
         (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
+    if hasattr(os, "sync"):
+        os.sync()
     return mbox
 
 

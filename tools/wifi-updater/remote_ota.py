@@ -201,7 +201,7 @@ def query_target_status(
     isc_mod_b64 = base64.b64encode((HERE / "x1e_isc_ota.py").read_bytes()).decode("ascii")
     pref_str = str(isc_mount) if isc_mount is not None else ""
     probe_py = f"""
-import base64, hashlib, json, os, platform, subprocess, sys, types
+import base64, hashlib, json, os, platform, re, subprocess, sys, types
 from pathlib import Path
 
 mod_src = base64.b64decode({isc_mod_b64!r}).decode("utf-8")
@@ -213,9 +213,17 @@ pref_val = {pref_str!r}
 pref = Path(pref_val) if pref_val else None
 isc = isc_mod.discover_macos_isc_mount(pref)
 kern_uuid = None
+boottime_sec = None
 if platform.system() == "Darwin":
     try:
         kern_uuid = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.uuid"], text=True).strip().upper()
+    except Exception:
+        pass
+    try:
+        bt_out = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.boottime"], text=True)
+        m_bt = re.search(r"sec\\s*=\\s*(\\d+)", bt_out)
+        if m_bt:
+            boottime_sec = int(m_bt.group(1))
     except Exception:
         pass
 
@@ -239,10 +247,15 @@ if isc.is_dir():
     if mp.is_file():
         try:
             meta = json.loads(mp.read_text(encoding="utf-8"))
+            rebooted_since_stage = (
+                not meta.get("staged_epoch")
+                or (boottime_sec is not None and boottime_sec > int(meta["staged_epoch"]))
+            )
             if (
                 {auto_clean_applied!r}
                 and kern_uuid
                 and meta.get("kernel_uuid") == kern_uuid
+                and rebooted_since_stage
                 and not meta.get("applied_and_cleaned")
             ):
                 if os.access(wdir, os.W_OK | os.X_OK):
@@ -536,8 +549,9 @@ def _trigger_reboot(
     ssh_port: Optional[int],
 ) -> None:
     reboot_script = (
-        "osascript -e 'tell application \"System Events\" to restart' >/dev/null 2>&1 "
-        "|| sudo -n shutdown -r now >/dev/null 2>&1"
+        "sync; sleep 1; "
+        "(osascript -e 'tell application \"System Events\" to restart' >/dev/null 2>&1 "
+        "|| sudo -n shutdown -r now >/dev/null 2>&1)"
     )
     if target:
         cmd = [*_ssh_base_cmd(target, ssh_key, ssh_port), reboot_script]
