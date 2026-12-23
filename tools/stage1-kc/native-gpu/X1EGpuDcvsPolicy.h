@@ -61,6 +61,14 @@ static inline uint32_t clampOpp(uint32_t opp, uint32_t lo, uint32_t hi)
     return opp;
 }
 
+static inline void applyOppFloor(uint32_t &want, uint32_t floorOpp, X1EDcvsState &st)
+{
+    if (want < floorOpp)
+        want = floorOpp;
+    if (want <= floorOpp)
+        st.downCount = 0u;
+}
+
 static inline uint32_t tableMaxOpp(uint32_t oppCount)
 {
     if (oppCount <= kMinSafeOpp)
@@ -133,6 +141,7 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
     bool rested = false;
     if (busyNs * 100ULL > s.dtNs * 85ULL || st.runNs >= 50000000ULL) {
         want = maxOpp;
+        st.downCount = 0u;
     } else {
         const uint32_t upOpp = oppForMHz(mhzTable, oppCount, (needMHz * 11ULL) / 10ULL, minOpp, maxOpp);
         if (upOpp > cur) {
@@ -167,14 +176,12 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
         st.wakeEndNs = s.nowNs + rawParams.wakeBoostNs;
         out.wakeBoosted = true;
     }
-    if (s.nowNs < st.wakeEndNs && want < wakeOpp)
-        want = wakeOpp;
+    if (s.nowNs < st.wakeEndNs)
+        applyOppFloor(want, wakeOpp, st);
 
     if (swapActive) {
         const uint32_t swapFloor = clampOpp(rawParams.swapFloorOpp, minOpp, maxOpp);
-        if (want < swapFloor)
-            want = swapFloor;
-        st.downCount = 0u;
+        applyOppFloor(want, swapFloor, st);
         out.swapFloorActive = true;
     }
 
