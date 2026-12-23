@@ -46,6 +46,12 @@ UPDATE_MOD = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = UPDATE_MOD
 SPEC.loader.exec_module(UPDATE_MOD)
 
+ISC_SPEC = importlib.util.spec_from_file_location("x1e_isc_ota", Path(__file__).resolve().parent / "x1e_isc_ota.py")
+assert ISC_SPEC is not None and ISC_SPEC.loader is not None
+ISC_MOD = importlib.util.module_from_spec(ISC_SPEC)
+sys.modules[ISC_SPEC.name] = ISC_MOD
+ISC_SPEC.loader.exec_module(ISC_MOD)
+
 
 def detect_lan_ip() -> str:
     try:
@@ -67,6 +73,7 @@ def pack_ota_bundle(
     profile: str,
     version_tag: str,
     include_local_sidecars: bool,
+    updater_dir: Optional[Path] = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     loader = efi_dir / "UniXNU.efi"
@@ -108,6 +115,15 @@ def pack_ota_bundle(
             entries.append(("kc-x1e.macho.adt", "Payloads/kc-x1e.macho.adt", adt))
         if tc.is_file():
             entries.append(("kc-x1e.macho.trustcache", "Payloads/kc-x1e.macho.trustcache", tc))
+    if updater_dir is not None:
+        for u_asset, u_name in (
+            ("updater-vmlinuz", "vmlinuz"),
+            ("updater-initramfs.img", "initramfs.img"),
+            ("updater-x1e80100-lenovo-yoga-slim7x.dtb", "x1e80100-lenovo-yoga-slim7x.dtb"),
+        ):
+            up = updater_dir / u_name
+            if up.is_file() and up.stat().st_size > 0:
+                entries.append((u_asset, f"Updater/{u_name}", up))
 
     files_meta: Dict[str, dict] = {}
     sha_lines: List[str] = []
@@ -135,6 +151,7 @@ def pack_ota_bundle(
     except Exception:
         pass
 
+    kernel_uuid = ISC_MOD.extract_kc_kernel_uuid(kc.read_bytes())
     manifest = {
         "schema": 1,
         "project": "Snapdragon-Hackintosh",
@@ -142,6 +159,7 @@ def pack_ota_bundle(
         "version": version_tag,
         "commit": git_rev,
         "profile": profile,
+        "kernel_uuid": kernel_uuid,
         "includes_private_sidecars": include_local_sidecars,
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "files": files_meta,
@@ -167,6 +185,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sp.add_argument("--kc-dir", type=Path, default=None)
         sp.add_argument("--kc-profile", default="legacy", choices=("legacy", "26C60", "26C60-control"))
         sp.add_argument("--config", type=Path, default=ROOT / "config" / "unixnu.toml")
+        sp.add_argument("--updater-dir", type=Path, default=None, help="Optional EFI/UniXNU/Updater dir to self-update Recovery")
         sp.add_argument("--out-dir", type=Path, default=ROOT / "build" / "ota-release")
         sp.add_argument("--version", default=time.strftime("v%Y.%m.%d-%H%M", time.gmtime()))
 
@@ -198,6 +217,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 profile=args.kc_profile,
                 version_tag=args.version,
                 include_local_sidecars=args.include_local_sidecars,
+                updater_dir=args.updater_dir,
             )
             return 0
 
@@ -211,6 +231,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     profile=args.kc_profile,
                     version_tag=args.version,
                     include_local_sidecars=args.include_local_sidecars,
+                    updater_dir=args.updater_dir,
                 )
             ip = detect_lan_ip()
             print("\nLAN OTA Server ready! Set LAN URL to:")
@@ -229,6 +250,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 profile=args.kc_profile,
                 version_tag=args.tag,
                 include_local_sidecars=False,
+                updater_dir=args.updater_dir,
             )
             assets = sorted(str(p) for p in args.out_dir.iterdir() if p.is_file())
             subprocess.run(

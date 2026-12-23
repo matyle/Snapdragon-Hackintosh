@@ -1,41 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""macOS Online & SSH Closed-Loop OTA Updater for Snapdragon Hackintosh (`remote_ota.py`).
+"""Standalone macOS Online OTA Updater & Recovery Controller (`remote_ota.py` / `x1e-ota`).
 
-Enables Apple-style zero-external-OS online updates on Lenovo Yoga Slim 7x (`83ED`) — either
-run directly inside Yoga's own macOS Terminal OR triggered remotely over SSH from another Mac/PC:
+Designed for **single-machine, zero-external-OS, zero-other-computer** daily use on Lenovo
+Yoga Slim 7x (`83ED`) after the one-time ESP Recovery setup (while also supporting optional
+`--target user@host` remote operation over SSH):
 
-1. `check` : Lightweight online check against GitHub Releases (`--github-repo`) or a LAN server
-             (`--lan-url`) — downloads only `update-manifest.json` (~2 KB) and displays remote
-             version, commit, asset list, and target `/Volumes/iSCBase` status.
-2. `update` (or `stage`):
-   - Fetches and SHA-256-verifies an OTA bundle from GitHub Releases (`--github-repo`), a LAN
-     server (`--lan-url`), a pre-packed release dir (`--from-ota-dir`), or packs a local build
-     (`--from-local-build`).
-   - Runs offline `DarwinBoot` binary preflight (`PE32+`, `MH_FILESET`, `NGPUADD2`,
-     `unixnu.toml <= 1023 B`) before writing a single byte.
-   - Stages 4 KiB self-indexing `X1EOTAC1` payload chunks + a 4 KiB `X1EMBOX1` one-shot boot
-     mailbox as normal unprivileged files in `/Volumes/iSCBase/` (locally or over SSH).
-   - With `--reboot`, restarts macOS into the unattended closed loop:
-     `macOS -> UniXNU.efi (reads iSC mailbox once, records last_mailbox.bin) -> RAM Updater`
-     `(reassembles & SHA-256/DarwinBoot-verifies in RAM, atomically updates ESP, preserves`
-     `local .adt/.trustcache, rotates Payloads.prev, arms BootNext) -> macOS`!
-3. `boot-once` : Arm a one-shot boot entry switch (e.g. `macos-prev` to roll back kernel, or
-                 `x1e-updater` to open the Recovery TUI) via `/Volumes/iSCBase`.
-
-Examples:
-  # Check online for updates from inside Yoga macOS (or add `--target user@yoga.local` via SSH)
-  python3 tools/wifi-updater/remote_ota.py check --github-repo <owner>/Snapdragon-Hackintosh
-
-  # Run online update directly inside Yoga's macOS Terminal (dry-run without --execute)
-  python3 tools/wifi-updater/remote_ota.py update --github-repo <owner>/Snapdragon-Hackintosh --execute --reboot
-
-  # Push a freshly compiled build over SSH from another Mac/PC and auto-reboot
-  python3 tools/wifi-updater/remote_ota.py update --from-local-build --efi-dir build/efi --kc-dir build/kc \
-    --target user@yoga.local --execute --reboot
-
-  # One-shot boot into previous kernel (`macos-prev`) or Recovery TUI (`x1e-updater`)
-  python3 tools/wifi-updater/remote_ota.py boot-once macos-prev --execute --reboot
+1. `check`    : Queries GitHub Releases (or a configured URL) directly over HTTPS, compares
+                remote `kernel_uuid` (`LC_UUID` of `com.apple.kernel`) against the currently
+                booted macOS kernel (`sysctl -n kern.uuid`), and reports whether an update is
+                available (automatically cleaning old already-applied chunks on `/Volumes/iSCBase`).
+2. `update`   : Downloads the online release, runs full offline `SHA-256` + `DarwinBoot`
+                preflight (`PE32+`, `MH_FILESET`, `NGPUADD2`, `boot-args <= 1023 B`), writes
+                4 KiB self-indexing `X1EOTAC1` chunks + a 4 KiB `X1EMBOX1` one-shot mailbox to
+                `/Volumes/iSCBase/`, and (with `--reboot`) reboots hands-free through the
+                on-ESP RAM Updater and straight back into macOS!
+3. `recovery` : Arms a one-shot boot into the on-ESP Wi-Fi Recovery TUI (`x1e-updater`).
+4. `rollback` : Arms a one-shot boot into the previous kernel (`macos-prev`).
+5. `config`   : Saves default `--github-repo` in `~/.config/x1e-ota/config.json` so daily
+                usage on Yoga macOS needs zero flags (`x1e-ota check` / `x1e-ota update --execute --reboot`).
 """
 from __future__ import annotations
 
@@ -50,6 +33,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -76,6 +60,23 @@ sys.modules[PUB_SPEC.name] = PUB_MOD
 PUB_SPEC.loader.exec_module(PUB_MOD)
 
 DEFAULT_ISC_MOUNT = Path("/Volumes/iSCBase")
+USER_CFG_PATH = Path.home() / ".config" / "x1e-ota" / "config.json"
+
+
+def load_user_config() -> dict:
+    defaults = {"github_repo": "sqlsec/Snapdragon-Hackintosh", "lan_url": ""}
+    if not USER_CFG_PATH.is_file():
+        return defaults
+    try:
+        data = json.loads(USER_CFG_PATH.read_text(encoding="utf-8"))
+        return {**defaults, **data} if isinstance(data, dict) else defaults
+    except Exception:
+        return defaults
+
+
+def save_user_config(cfg: dict) -> None:
+    USER_CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    USER_CFG_PATH.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _http_get(url: str, timeout: float = 30.0) -> bytes:
@@ -134,32 +135,60 @@ def query_target_status(
     ssh_key: Optional[Path],
     ssh_port: Optional[int],
     isc_mount: Path,
+    auto_clean_applied: bool = True,
 ) -> dict:
     probe_py = f"""
-import hashlib, json, os, platform
+import hashlib, json, os, platform, subprocess
 from pathlib import Path
 
 isc = Path({str(isc_mount)!r})
+kern_uuid = None
+if platform.system() == "Darwin":
+    try:
+        kern_uuid = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.uuid"], text=True).strip().upper()
+    except Exception:
+        pass
+
 info = {{
     "hostname": platform.node(),
     "system": platform.system(),
     "machine": platform.machine(),
     "kernel_version": platform.version(),
+    "running_kernel_uuid": kern_uuid,
     "isc_mount": str(isc),
     "isc_mounted": isc.is_dir(),
     "isc_free_mib": None,
     "staged_meta": None,
+    "auto_cleaned_applied_chunks": False,
     "metal_bundle_sha256": None,
 }}
 if isc.is_dir():
-    st = os.statvfs(isc)
-    info["isc_free_mib"] = round((st.f_bavail * st.f_frsize) / (1024 * 1024), 2)
-    mp = isc / {ISC_MOD.STAGE_META_FILENAME!r}
+    wdir = isc / {ISC_MOD.STAGE_SUBDIR_NAME!r}
+    if not wdir.is_dir():
+        wdir = isc
+    mp = wdir / {ISC_MOD.STAGE_META_FILENAME!r}
+    cp = wdir / {ISC_MOD.PAYLOAD_CHUNKS_FILENAME!r}
+    bp = wdir / {ISC_MOD.MAILBOX_FILENAME!r}
     if mp.is_file():
         try:
-            info["staged_meta"] = json.loads(mp.read_text(encoding="utf-8"))
+            meta = json.loads(mp.read_text(encoding="utf-8"))
+            if (
+                {auto_clean_applied!r}
+                and kern_uuid
+                and meta.get("kernel_uuid") == kern_uuid
+                and (cp.exists() or bp.exists())
+            ):
+                for p in (cp, bp):
+                    if p.exists():
+                        p.unlink()
+                meta["applied_and_cleaned"] = True
+                mp.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
+                info["auto_cleaned_applied_chunks"] = True
+            info["staged_meta"] = meta
         except Exception:
             info["staged_meta"] = {{"raw": "unreadable"}}
+    st = os.statvfs(isc)
+    info["isc_free_mib"] = round((st.f_bavail * st.f_frsize) / (1024 * 1024), 2)
 for gp in (
     Path("/Library/GPUBundles/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2"),
     Path("/Library/Application Support/SnapdragonHackintosh/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2"),
@@ -194,7 +223,15 @@ def fetch_online_manifest_only(
             if github_tag
             else f"https://api.github.com/repos/{github_repo}/releases/latest"
         )
-        rel = json.loads(_http_get(api_url).decode("utf-8"))
+        try:
+            rel = json.loads(_http_get(api_url).decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise RuntimeError(
+                    f"No published OTA Release found in GitHub repo '{github_repo}' yet "
+                    f"(publish one with `publish_release.py github --repo {github_repo} --tag vYYYY.MM.DD`)."
+                ) from exc
+            raise
         assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", []) if "name" in a}
         if "update-manifest.json" not in assets:
             raise RuntimeError(f"GitHub Release {rel.get('tag_name', '?')} in {github_repo} has no update-manifest.json")
@@ -259,7 +296,6 @@ def fetch_ota_bundle_to_dir(
     else:
         raise RuntimeError("specify one of --github-repo, --lan-url, --from-local-build, or --from-ota-dir")
 
-    # Run full SHA-256 & DarwinBoot structural preflight before staging!
     tar_bytes = ISC_MOD.pack_ota_release_dir_to_tar(dest_dir)
     with tempfile.TemporaryDirectory(prefix="x1e-ota-preflight-") as check_td:
         chk = Path(check_td)
@@ -274,6 +310,26 @@ def fetch_ota_bundle_to_dir(
     return manifest, src_label
 
 
+def _ensure_local_isc_writable(isc_mount: Path) -> None:
+    """If `/Volumes/iSCBase` root is owned by UID 1000/root (from Linux formatting), create
+    `/Volumes/iSCBase/.x1e-ota` owned by the current macOS user once via sudo so daily OTA runs unprivileged.
+    """
+    wdir = ISC_MOD.resolve_isc_writable_dir(isc_mount)
+    if os_access_writable(wdir):
+        return
+    sub = isc_mount / ISC_MOD.STAGE_SUBDIR_NAME
+    uid, gid = subprocess.check_output(["id", "-u"], text=True).strip(), subprocess.check_output(["id", "-g"], text=True).strip()
+    print(f"首次初始化 {sub} 写入权限（仅需一次 sudo 授权）...", flush=True)
+    subprocess.run(["sudo", "mkdir", "-p", str(sub)], check=True)
+    subprocess.run(["sudo", "chown", f"{uid}:{gid}", str(sub)], check=True)
+
+
+def os_access_writable(path: Path) -> bool:
+    import os
+
+    return os.access(path, os.W_OK | os.X_OK)
+
+
 def _stage_tar_on_target(
     *,
     target: Optional[str],
@@ -285,17 +341,19 @@ def _stage_tar_on_target(
     meta_extra: dict,
 ) -> dict:
     if not target:
+        _ensure_local_isc_writable(isc_mount)
         mbox = ISC_MOD.stage_ota_tar_to_isc_dir(
             isc_mount,
             ota_tar_bytes,
             target_entry_id=target_entry_id,
             meta_extra=meta_extra,
         )
-        got_mbox = ISC_MOD.scan_isc_best_mailbox(isc_mount / ISC_MOD.MAILBOX_FILENAME)
-        got_tar = ISC_MOD.reassemble_ota_tar_from_isc(isc_mount / ISC_MOD.PAYLOAD_CHUNKS_FILENAME, mbox)
+        wdir = ISC_MOD.resolve_isc_writable_dir(isc_mount)
+        got_mbox = ISC_MOD.scan_isc_best_mailbox(wdir / ISC_MOD.MAILBOX_FILENAME)
+        got_tar = ISC_MOD.reassemble_ota_tar_from_isc(wdir / ISC_MOD.PAYLOAD_CHUNKS_FILENAME, mbox)
         if got_mbox is None or got_mbox.seq != mbox.seq or hashlib.sha256(got_tar).digest() != mbox.payload_sha256:
             raise RuntimeError("local iSC staging read-back verification failed")
-        return json.loads((isc_mount / ISC_MOD.STAGE_META_FILENAME).read_text(encoding="utf-8"))
+        return json.loads((wdir / ISC_MOD.STAGE_META_FILENAME).read_text(encoding="utf-8"))
 
     isc_mod_b64 = base64.b64encode((HERE / "x1e_isc_ota.py").read_bytes()).decode("ascii")
     meta_json = json.dumps(meta_extra)
@@ -315,11 +373,12 @@ mbox = isc_mod.stage_ota_tar_to_isc_dir(
     target_entry_id={target_entry_id!r},
     meta_extra=json.loads({meta_json!r}),
 )
-got_mbox = isc_mod.scan_isc_best_mailbox(isc_dir / isc_mod.MAILBOX_FILENAME)
-got_tar = isc_mod.reassemble_ota_tar_from_isc(isc_dir / isc_mod.PAYLOAD_CHUNKS_FILENAME, mbox)
+wdir = isc_mod.resolve_isc_writable_dir(isc_dir)
+got_mbox = isc_mod.scan_isc_best_mailbox(wdir / isc_mod.MAILBOX_FILENAME)
+got_tar = isc_mod.reassemble_ota_tar_from_isc(wdir / isc_mod.PAYLOAD_CHUNKS_FILENAME, mbox)
 if got_mbox is None or got_mbox.seq != mbox.seq or hashlib.sha256(got_tar).digest() != mbox.payload_sha256:
     raise RuntimeError("remote iSC staging read-back verification failed")
-print((isc_dir / isc_mod.STAGE_META_FILENAME).read_text(encoding="utf-8"))
+print((wdir / isc_mod.STAGE_META_FILENAME).read_text(encoding="utf-8"))
 """
     out = _run_remote_python(target, ssh_key, ssh_port, remote_py, stdin_bytes=ota_tar_bytes)
     return json.loads(out.decode("utf-8"))
@@ -334,8 +393,10 @@ def _stage_boot_once_on_target(
     entry_id: str,
 ) -> dict:
     if not target:
+        _ensure_local_isc_writable(isc_mount)
         ISC_MOD.stage_boot_once_to_isc_dir(isc_mount, entry_id)
-        return json.loads((isc_mount / ISC_MOD.STAGE_META_FILENAME).read_text(encoding="utf-8"))
+        wdir = ISC_MOD.resolve_isc_writable_dir(isc_mount)
+        return json.loads((wdir / ISC_MOD.STAGE_META_FILENAME).read_text(encoding="utf-8"))
 
     isc_mod_b64 = base64.b64encode((HERE / "x1e_isc_ota.py").read_bytes()).decode("ascii")
     remote_py = f"""
@@ -348,7 +409,8 @@ exec(compile(mod_src, "x1e_isc_ota.py", "exec"), isc_mod.__dict__)
 
 isc_dir = Path({str(isc_mount)!r})
 isc_mod.stage_boot_once_to_isc_dir(isc_dir, {entry_id!r})
-print((isc_dir / isc_mod.STAGE_META_FILENAME).read_text(encoding="utf-8"))
+wdir = isc_mod.resolve_isc_writable_dir(isc_dir)
+print((wdir / isc_mod.STAGE_META_FILENAME).read_text(encoding="utf-8"))
 """
     out = _run_remote_python(target, ssh_key, ssh_port, remote_py)
     return json.loads(out.decode("utf-8"))
@@ -403,23 +465,28 @@ def _trigger_reboot(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    user_cfg = load_user_config()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add_target_opts(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--target", default=None, help="Optional SSH user@host for remote execution (omit on local Yoga)")
+        sp.add_argument("--target", default=None, help="Optional SSH user@host (omit when running directly on Yoga macOS)")
         sp.add_argument("--ssh-key", type=Path, default=None, help="Optional SSH private key path")
         sp.add_argument("--ssh-port", type=int, default=None, help="Optional SSH port")
         sp.add_argument("--isc-mount", type=Path, default=DEFAULT_ISC_MOUNT, help="Mounted iSC volume path (default: /Volumes/iSCBase)")
 
-    p_st = sub.add_parser("status", help="Inspect live macOS & /Volumes/iSCBase staging status (read-only)")
+    p_cfg = sub.add_parser("config", help="View or save default online OTA source (~/.config/x1e-ota/config.json)")
+    p_cfg.add_argument("--github-repo", default=None, help="Set default GitHub owner/repo")
+    p_cfg.add_argument("--lan-url", default=None, help="Set optional default LAN URL (pass '' to clear)")
+
+    p_st = sub.add_parser("status", help="Inspect live macOS kernel UUID & /Volumes/iSCBase status (read-only)")
     add_target_opts(p_st)
 
-    p_chk = sub.add_parser("check", help="Check online (GitHub Releases or LAN) for available updates without downloading payloads")
+    p_chk = sub.add_parser("check", help="Check online for updates and compare against running macOS kernel UUID")
     add_target_opts(p_chk)
-    p_chk.add_argument("--github-repo", default="sqlsec/Snapdragon-Hackintosh", help="GitHub owner/repo to query")
+    p_chk.add_argument("--github-repo", default=user_cfg.get("github_repo", "sqlsec/Snapdragon-Hackintosh"))
     p_chk.add_argument("--tag", default=None, help="Optional specific GitHub Release tag (defaults to latest)")
-    p_chk.add_argument("--lan-url", default=None, help="Optional LAN update server URL (overrides --github-repo)")
+    p_chk.add_argument("--lan-url", default=user_cfg.get("lan_url") or None, help="Optional LAN update server URL")
 
     def add_update_parser(name: str, help_text: str) -> None:
         sp = sub.add_parser(name, help=help_text)
@@ -428,20 +495,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sp.add_argument("--from-ota-dir", type=Path, default=None, help="Use pre-packed OTA release directory")
         sp.add_argument("--github-repo", default=None, help="Pull latest (or --tag) OTA release from GitHub owner/repo")
         sp.add_argument("--tag", default=None, help="Specific GitHub Release tag (defaults to latest)")
-        sp.add_argument("--lan-url", default=None, help="Pull OTA release from LAN HTTP server (e.g. http://host:8765)")
+        sp.add_argument("--lan-url", default=None, help="Pull OTA release from LAN HTTP server")
         sp.add_argument("--efi-dir", type=Path, default=ROOT / "build" / "efi")
         sp.add_argument("--kc-dir", type=Path, default=None)
         sp.add_argument("--kc-profile", default="legacy", choices=("legacy", "26C60", "26C60-control"))
         sp.add_argument("--config", type=Path, default=ROOT / "config" / "unixnu.toml")
         sp.add_argument("--version", default=None)
         sp.add_argument("--target-entry", default="x1e-updater", help="Boot entry id for UniXNU mailbox (default: x1e-updater)")
+        sp.add_argument("--force", action="store_true", help="Stage update even if running kernel UUID already matches")
         sp.add_argument("--execute", action="store_true", help="Write verified OTA chunks + mailbox to /Volumes/iSCBase")
         sp.add_argument("--reboot", action="store_true", help="Trigger macOS reboot immediately after --execute")
 
     add_update_parser("update", "Download/verify online OTA & stage closed-loop update into /Volumes/iSCBase")
     add_update_parser("stage", "Alias for `update`")
 
-    p_boot = sub.add_parser("boot-once", help="Arm one-shot UniXNU boot entry switch via iSC mailbox (e.g. macos-prev or x1e-updater)")
+    p_rec = sub.add_parser("recovery", help="Reboot once directly into On-ESP Wi-Fi Recovery (`x1e-updater`)")
+    add_target_opts(p_rec)
+    p_rec.add_argument("--execute", action="store_true", help="Arm one-shot Recovery mailbox in /Volumes/iSCBase")
+    p_rec.add_argument("--reboot", action="store_true", help="Reboot immediately into Recovery")
+
+    p_rb = sub.add_parser("rollback", help="Reboot once into previous fallback kernel (`macos-prev`)")
+    add_target_opts(p_rb)
+    p_rb.add_argument("--execute", action="store_true", help="Arm one-shot macos-prev mailbox in /Volumes/iSCBase")
+    p_rb.add_argument("--reboot", action="store_true", help="Reboot immediately into macos-prev")
+
+    p_boot = sub.add_parser("boot-once", help="Arm one-shot UniXNU boot entry switch via iSC mailbox")
     p_boot.add_argument("entry_id", help="Target unixnu.toml [[entry]] id (e.g. macos-prev, x1e-updater, macos)")
     add_target_opts(p_boot)
     p_boot.add_argument("--execute", action="store_true", help="Write one-shot mailbox to /Volumes/iSCBase")
@@ -452,6 +530,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     try:
+        if args.cmd == "config":
+            if args.github_repo is not None:
+                user_cfg["github_repo"] = args.github_repo.strip()
+            if args.lan_url is not None:
+                user_cfg["lan_url"] = args.lan_url.strip()
+            if args.github_repo is not None or args.lan_url is not None:
+                save_user_config(user_cfg)
+            print(json.dumps(user_cfg, indent=2, ensure_ascii=False))
+            return 0
+
         if args.cmd == "status":
             st = query_target_status(
                 target=args.target,
@@ -476,17 +564,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             files_map = manifest.get("files", {})
             total_mib = sum(int(m.get("size", 0)) for m in files_map.values()) / (1024 * 1024)
+            run_uuid = st.get("running_kernel_uuid")
+            rem_uuid = manifest.get("kernel_uuid")
+            up_to_date = bool(run_uuid and rem_uuid and run_uuid == rem_uuid)
+
             print(f"=== X1E macOS Online Update Check ({src_label}) ===")
             print(f"  Current host   : {st.get('hostname')} ({st.get('kernel_version')})")
+            if run_uuid:
+                print(f"  Running kernel : {run_uuid}")
             print(f"  iSC staging    : {st.get('isc_mount')} ({'mounted' if st.get('isc_mounted') else 'NOT mounted'}, free: {st.get('isc_free_mib')} MiB)")
-            print(f"  Remote version : {manifest.get('version')} (commit {manifest.get('commit')}, profile {manifest.get('profile')}, published {manifest.get('created_utc')})")
+            if st.get("auto_cleaned_applied_chunks"):
+                print("  Auto-cleanup   : Reclaimed previous already-applied OTA chunks from /Volumes/iSCBase")
+            print(f"  Remote version : {manifest.get('version')} (commit {manifest.get('commit')}, kernel_uuid={rem_uuid or 'n/a'})")
             print(f"  Bundle size    : {total_mib:.2f} MiB across {len(files_map)} component(s)")
             for name, meta in sorted(files_map.items(), key=lambda kv: kv[1].get("esp_rel", kv[0])):
-                print(f"    - {meta.get('esp_rel', name):<34} sha256={meta.get('sha256', '')[:12]}  ({int(meta.get('size', 0)) / (1024 * 1024):.2f} MiB)")
+                print(f"    - {meta.get('esp_rel', name):<38} sha256={meta.get('sha256', '')[:12]}  ({int(meta.get('size', 0)) / (1024 * 1024):.2f} MiB)")
             if notes:
                 first_lines = [ln for ln in notes.splitlines() if ln.strip()][:5]
                 if first_lines:
                     print("  Release notes  : " + " | ".join(first_lines))
+            print(f"\n  Status         : {'当前运行内核已是最新版本 (Up to date)' if up_to_date else '发现可更新版本 (Update available)'}")
             return 0
 
         if args.cmd == "cleanup":
@@ -499,29 +596,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Cleaned staged iSC files on {args.target or 'local'}: {removed or '(nothing staged)'}")
             return 0
 
-        if args.cmd == "boot-once":
+        if args.cmd in ("recovery", "rollback", "boot-once"):
+            entry_id = (
+                "x1e-updater"
+                if args.cmd == "recovery"
+                else ("macos-prev" if args.cmd == "rollback" else args.entry_id)
+            )
             where = f"{args.target}:{args.isc_mount}" if args.target else str(args.isc_mount)
             print(f"=== X1E One-Shot Boot Mailbox Plan ({where}) ===")
-            print(f"  Target entry id : {args.entry_id}")
-            print(f"  Mode            : 1 (BOOT_ENTRY_ONCE)")
+            print(f"  Target entry id : {entry_id}")
+            print("  Mode            : 1 (BOOT_ENTRY_ONCE)")
             print(f"  Auto-reboot     : {'yes' if args.reboot else 'no'}")
             if not args.execute:
-                print("\nDry-run preview complete (no files written). Re-run with --execute to arm.")
+                print("\nDry-run preview complete (no files written). Re-run with --execute [--reboot] to arm.")
                 return 0
             meta = _stage_boot_once_on_target(
                 target=args.target,
                 ssh_key=args.ssh_key,
                 ssh_port=args.ssh_port,
                 isc_mount=args.isc_mount,
-                entry_id=args.entry_id,
+                entry_id=entry_id,
             )
-            print(f"\nArmed one-shot mailbox seq={meta['seq']} -> entry '{args.entry_id}'!")
+            print(f"\nArmed one-shot mailbox seq={meta['seq']} -> entry '{entry_id}'!")
             if args.reboot:
                 _trigger_reboot(target=args.target, ssh_key=args.ssh_key, ssh_port=args.ssh_port)
                 print("Reboot triggered.")
             return 0
 
         if args.cmd in ("update", "stage"):
+            gh_repo = args.github_repo
+            lan_url = args.lan_url
+            if not args.from_local_build and args.from_ota_dir is None and not gh_repo and not lan_url:
+                lan_url = user_cfg.get("lan_url") or None
+                if not lan_url:
+                    gh_repo = user_cfg.get("github_repo", "sqlsec/Snapdragon-Hackintosh")
+
             st = query_target_status(
                 target=args.target,
                 ssh_key=args.ssh_key,
@@ -531,15 +640,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not st.get("isc_mounted"):
                 raise RuntimeError(f"target iSC volume {args.isc_mount} is not mounted on {args.target or 'local host'}")
 
+            # Fast pre-check when pulling online: skip 90+ MiB download if running kernel UUID already matches!
+            if (lan_url or gh_repo) and not args.force and st.get("running_kernel_uuid"):
+                rem_manifest, _, src_lbl, _ = fetch_online_manifest_only(
+                    github_repo=None if lan_url else gh_repo,
+                    github_tag=args.tag,
+                    lan_url=lan_url,
+                )
+                if rem_manifest.get("kernel_uuid") and rem_manifest.get("kernel_uuid") == st.get("running_kernel_uuid"):
+                    print(
+                        f"当前运行内核 ({st['running_kernel_uuid']}) 与 {src_lbl} 最新版本 "
+                        f"{rem_manifest.get('version')} 完全一致，无需重复下载更新（如需强制重刷请加 --force）。"
+                    )
+                    return 0
+
             with tempfile.TemporaryDirectory(prefix="x1e-remote-ota-") as td:
                 bundle_dir = Path(td) / "ota"
                 manifest, src_label = fetch_ota_bundle_to_dir(
                     bundle_dir,
                     from_local_build=args.from_local_build,
                     from_ota_dir=args.from_ota_dir,
-                    github_repo=args.github_repo,
+                    github_repo=gh_repo,
                     github_tag=args.tag,
-                    lan_url=args.lan_url,
+                    lan_url=lan_url,
                     efi_dir=args.efi_dir,
                     kc_dir=args.kc_dir,
                     kc_profile=args.kc_profile,
@@ -554,7 +677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"=== X1E macOS Closed-Loop Online Update Plan ({where}) ===")
                 print(f"  Target host     : {st.get('hostname')} ({st.get('system')} {st.get('machine')}, free iSC: {st.get('isc_free_mib')} MiB)")
                 print(f"  OTA source      : {src_label}")
-                print(f"  Bundle version  : {manifest.get('version')} (commit {manifest.get('commit')}, profile {manifest.get('profile')})")
+                print(f"  Bundle version  : {manifest.get('version')} (commit {manifest.get('commit')}, kernel_uuid={manifest.get('kernel_uuid') or 'n/a'})")
                 print(f"  Payload archive : {len(ota_tar) / (1024 * 1024):.2f} MiB ({n_chunks} x 4 KiB X1EOTAC1 chunks, sha256={tar_sha[:16]}...)")
                 print(f"  Assets          : {', '.join(sorted(manifest.get('files', {}).keys()))}")
                 print("  Closed-loop flow: stage on iSC -> UniXNU.efi one-shot boot -> RAM Updater atomic ESP swap -> auto-reboot to macOS")
@@ -574,6 +697,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "version": manifest.get("version"),
                         "commit": manifest.get("commit"),
                         "profile": manifest.get("profile"),
+                        "kernel_uuid": manifest.get("kernel_uuid"),
                         "source": src_label,
                     },
                 )

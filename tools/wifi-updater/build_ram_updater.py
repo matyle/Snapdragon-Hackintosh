@@ -298,17 +298,40 @@ X1E_MODULE_PATTERNS = (
     "crypto/cmac",
     "crypto/sha256",
     "crypto/arc4",
+    "drivers/crypto/qcom-rng",
     "drivers/hid/i2c-hid/",
     "drivers/hid/usbhid/",
     "drivers/hid/hid-generic",
     "drivers/hid/hid-multitouch",
+    "drivers/input/keyboard/gpio_keys",
+    "drivers/input/misc/pm8941-pwrkey",
     "drivers/i2c/busses/i2c-qcom-geni",
+    "drivers/spi/spi-geni-qcom",
+    "drivers/dma/qcom/gpi",
+    "drivers/dma/qcom/bam_dma",
+    "drivers/hwspinlock/qcom_hwspinlock",
+    "drivers/mailbox/qcom-apcs-ipc-mailbox",
+    "drivers/mailbox/qcom-cpucp-mbox",
     "drivers/pci/controller/dwc/pcie-qcom",
+    "drivers/pci/pwrctrl/pci-pwrctrl-pwrseq",
+    "drivers/power/sequencing/pwrseq-qcom-wcn",
+    "drivers/power/sequencing/pwrseq-pcie-m2",
+    "drivers/power/reset/qcom-pon",
     "drivers/phy/qualcomm/",
+    "drivers/phy/phy-snps-eusb2",
     "drivers/clk/qcom/",
+    "drivers/cpufreq/qcom-cpufreq-hw",
     "drivers/interconnect/qcom/",
     "drivers/pinctrl/qcom/",
     "drivers/regulator/qcom",
+    "drivers/regulator/fixed",
+    "drivers/regulator/gpio-regulator",
+    "drivers/mfd/qcom-spmi-pmic",
+    "drivers/base/regmap/regmap-spmi",
+    "drivers/nvmem/nvmem_qcom-spmi-sdam",
+    "drivers/nvmem/nvmem_qfprom",
+    "drivers/rtc/rtc-pm8xxx",
+    "drivers/thermal/qcom/",
     "drivers/soc/qcom/",
     "drivers/pmdomain/qcom/",
     "drivers/rpmsg/",
@@ -318,10 +341,15 @@ X1E_MODULE_PATTERNS = (
     "drivers/usb/dwc3/",
     "drivers/usb/host/xhci-plat-hcd",
     "drivers/usb/typec/ucsi/",
+    "drivers/usb/typec/mux/ps883x",
     "drivers/usb/storage/",
     "drivers/net/usb/r8152",
     "drivers/net/usb/cdc_ether",
     "drivers/net/usb/cdc_ncm",
+    "drivers/virtio/virtio_pci",
+    "drivers/virtio/virtio_input",
+    "drivers/net/virtio_net",
+    "drivers/gpu/drm/virtio/virtio-gpu",
     "fs/fat/",
     "fs/efivarfs/",
     "fs/nls/nls_cp437",
@@ -406,8 +434,19 @@ sleep 1
   reboot -f
 ) &
 
-TTY=/dev/tty1
-[ -c "$TTY" ] || TTY=/dev/console
+if [ -e /sys/class/graphics/fb0 ] && [ -c /dev/tty1 ]; then
+  TTY=/dev/tty1
+elif [ -c /dev/ttyAMA0 ]; then
+  TTY=/dev/ttyAMA0
+else
+  TTY=/dev/console
+fi
+for arg in $(cat /proc/cmdline 2>/dev/null); do
+  case "$arg" in
+    x1e.tty=*) TTY="/dev/${arg#x1e.tty=}" ;;
+  esac
+done
+
 while :; do
   clear >"$TTY" 2>&1 || true
   python3 /opt/x1e-updater/tools/wifi-updater/x1e_updater_ui.py <"$TTY" >"$TTY" 2>&1 && break
@@ -415,6 +454,9 @@ while :; do
   sleep 3 || /bin/sh <"$TTY" >"$TTY" 2>&1
 done
 sync
+if [ "$(cat /run/x1e-action 2>/dev/null)" = "poweroff" ]; then
+  poweroff -f
+fi
 reboot -f
 """
 
@@ -970,7 +1012,7 @@ type = "linux"
 path = "Updater/vmlinuz"
 initrd = "Updater/initramfs.img"
 dtb = "Updater/x1e80100-lenovo-yoga-slim7x.dtb"
-args = "rdinit=/init console=tty0 clk_ignore_unused pd_ignore_unused arm64.nopauth iommu.passthrough=0 deferred_probe_timeout=30"
+args = "rdinit=/init console=tty0 fbcon=font:TER16x32 clk_ignore_unused pd_ignore_unused arm64.nopauth iommu.passthrough=0 deferred_probe_timeout=30"
 enabled = true
 "@
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -1004,7 +1046,7 @@ if 'id = "x1e-updater"' not in text:
         'path = "Updater/vmlinuz"\\n'
         'initrd = "Updater/initramfs.img"\\n'
         'dtb = "Updater/x1e80100-lenovo-yoga-slim7x.dtb"\\n'
-        'args = "rdinit=/init console=tty0 clk_ignore_unused pd_ignore_unused arm64.nopauth iommu.passthrough=0 deferred_probe_timeout=30"\\n'
+        'args = "rdinit=/init console=tty0 fbcon=font:TER16x32 clk_ignore_unused pd_ignore_unused arm64.nopauth iommu.passthrough=0 deferred_probe_timeout=30"\\n'
         'enabled = true\\n'
     )
     anchor = '[[entry]]\\nid = "exit"'

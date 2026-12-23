@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""On-device interactive UI and OTA engine for the X1E RAM Linux Updater.
+"""On-device interactive Recovery UI and OTA engine for the X1E RAM Linux Updater.
 
-Runs directly on `/dev/tty1` inside the ESP-booted RAM Linux environment
-(`EFI/UniXNU/Updater/`), providing a full-screen keyboard-driven menu (Up/Down/Enter
-or number keys 1-6) on Yoga Slim 7x's OLED framebuffer:
+Runs directly on `/dev/tty1` (`fbcon=font:TER16x32`) inside the ESP-booted RAM Linux
+environment (`EFI/UniXNU/Updater/`), using 100% pure ASCII so every character renders
+crisply on bare-metal Linux kernel framebuffer consoles without needing userspace CJK fonts:
 
-  [1] 连接 Wi-Fi 网络       (Scan & Connect Wi-Fi, save to Updater/wifi.json)
-  [2] 在线检查并增量更新    (Check & Apply OTA Update from GitHub Release or LAN Mac)
-  [3] 一键回退上一版内核    (Rollback ESP from Payloads.prev / .prev.efi)
-  [4] 导出上次 macOS 日志   (Extract XNU 512 KiB log ring from iSC partition to ESP)
-  [5] 切换更新源            (Configure GitHub Repo or LAN Mac mini Server URL)
-  [6] 重启进入 macOS        (Arm one-shot BootNext & Reboot to macOS 27)
-  [Q] 关机                  (Power Off)
-
-Also supports `--render-preview` on any host (macOS/Linux) for automated UI testing
-and terminal screenshot generation without touching disks.
+  [1] Scan & Connect Wi-Fi       (save credentials to Updater/wifi.json)
+  [2] Check & Apply OTA Update   (pull incremental delta from GitHub Releases or LAN)
+  [3] Rollback Previous Kernel   (restore ESP from Payloads.prev / .prev.efi)
+  [4] Export XNU Kernel Log      (extract 512 KiB log ring from iSC partition to ESP)
+  [5] Switch Update Source       (configure GitHub owner/repo or LAN URL)
+  [6] Reboot to macOS 27         (arm one-shot BootNext & reboot)
+  [Q] Power Off
 """
 from __future__ import annotations
 
@@ -257,7 +254,7 @@ def discover_esp_partition(mountpoint: Path = Path("/run/esp")) -> EspMountManag
             if (mountpoint / "EFI" / "UniXNU").is_dir():
                 return EspMountManager(mountpoint, dev)
             subprocess.run(["umount", str(mountpoint)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    raise RuntimeError("未找到包含 EFI/UniXNU 的 FAT32 引导分区 (ESP/XBOOTLDR not found)")
+    raise RuntimeError("FAT32 boot partition containing EFI/UniXNU was not found (ESP/XBOOTLDR missing)")
 
 
 # ---------------------------------------------------------------------------
@@ -307,7 +304,12 @@ def resolve_remote_manifest(sources_cfg: dict) -> Tuple[dict, Dict[str, str], st
     if not repo or "/" not in repo:
         raise RuntimeError(f"Invalid GitHub repo: {repo!r}")
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
-    rel = json.loads(_http_get_bytes(api_url).decode("utf-8"))
+    try:
+        rel = json.loads(_http_get_bytes(api_url).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError(f"No published GitHub Release found in '{repo}' yet (HTTP 404)") from exc
+        raise
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", []) if "name" in a}
     if "update-manifest.json" not in assets:
         raise RuntimeError(
@@ -354,14 +356,22 @@ def compute_ota_delta(esp: EspMountManager, manifest: dict) -> List[dict]:
     return rows
 
 
+UPDATER_SELF_RELS = {
+    "Updater/vmlinuz",
+    "Updater/initramfs.img",
+    "Updater/x1e80100-lenovo-yoga-slim7x.dtb",
+}
+
+
 def apply_staged_manifest_dir_to_esp(
     esp: EspMountManager,
     efi_stage: Path,
     cfg_stage: Path,
     manifest: dict,
+    updater_stage: Optional[Dict[str, Path]] = None,
 ) -> UPDATE_MOD.EspUpdatePlan:
     """Complete missing local sidecars (`.adt`/`.trustcache`), run full DarwinBoot preflight,
-    and atomically apply `efi_stage` + `cfg_stage` onto `esp`.
+    and atomically apply `efi_stage` + `cfg_stage` (+ optional Recovery `Updater/*` self-updates) onto `esp`.
     """
     ux = esp.unixnu_dir
     for local_sidecar in ("kc-x1e.macho.adt", "kc-x1e.macho.trustcache"):
@@ -370,7 +380,7 @@ def apply_staged_manifest_dir_to_esp(
             installed_sc = ux / "Payloads" / local_sidecar
             if not installed_sc.is_file():
                 raise RuntimeError(
-                    f"ESP 上缺少本机 {local_sidecar}，无法在不带私有文件的公开更新包上完成拼装"
+                    f"Missing machine-local {local_sidecar} on ESP; cannot assemble public OTA bundle"
                 )
             shutil.copy2(installed_sc, staged_sc)
 
@@ -396,6 +406,13 @@ def apply_staged_manifest_dir_to_esp(
     try:
         with tempfile.TemporaryDirectory(prefix="x1e-esp-bkp-") as bkp_td:
             UPDATE_MOD.execute_esp_plan(plan, backup_root=Path(bkp_td), arm_bootnext=False)
+        if updater_stage:
+            for esp_rel, src_file in sorted(updater_stage.items()):
+                if esp_rel in UPDATER_SELF_RELS and src_file.is_file():
+                    dst_u = ux / esp_rel
+                    data_u = src_file.read_bytes()
+                    if not dst_u.is_file() or UPDATE_MOD.sha256_file(dst_u) != UPDATE_MOD.sha256_bytes(data_u):
+                        UPDATE_MOD.atomic_write_verified(dst_u, data_u)
     finally:
         if hasattr(os, "sync"):
             os.sync()
@@ -429,12 +446,19 @@ def download_and_apply_ota(
             "unixnu.toml": cfg_stage,
         }
 
+        upd_stage_dir = stage_dir / "updater"
+        upd_stage_dir.mkdir(parents=True)
+        updater_stage: Dict[str, Path] = {}
+
         files_map: Dict[str, dict] = manifest.get("files", {})
         for asset_name, meta in files_map.items():
             esp_rel = meta["esp_rel"]
             want_sha = meta["sha256"]
             want_size = int(meta["size"])
             dst = stage_targets.get(esp_rel)
+            if dst is None and esp_rel in UPDATER_SELF_RELS:
+                dst = upd_stage_dir / Path(esp_rel).name
+                updater_stage[esp_rel] = dst
             if dst is None:
                 continue
             live_file = ux / esp_rel
@@ -460,10 +484,10 @@ def download_and_apply_ota(
                         on_progress(asset_name, got, want_size, (got / (1024 * 1024)) / dt)
             if h.hexdigest() != want_sha:
                 raise RuntimeError(
-                    f"{asset_name} 下载校验失败 (expected {want_sha[:12]}, got {h.hexdigest()[:12]})"
+                    f"{asset_name} SHA-256 mismatch (expected {want_sha[:12]}, got {h.hexdigest()[:12]})"
                 )
 
-        return apply_staged_manifest_dir_to_esp(esp, efi_stage, cfg_stage, manifest)
+        return apply_staged_manifest_dir_to_esp(esp, efi_stage, cfg_stage, manifest, updater_stage=updater_stage)
 
 
 def discover_isc_source_on_linux() -> Optional[Path]:
@@ -533,12 +557,16 @@ def maybe_apply_staged_isc_ota(
                 "Payloads/kc-x1e.macho.gpuaddon": efi_stage / "kc-x1e.macho.gpuaddon",
                 "unixnu.toml": cfg_stage,
             }
+            updater_stage: Dict[str, Path] = {}
             for asset_name, meta in manifest.get("files", {}).items():
-                dst = stage_targets.get(meta["esp_rel"])
+                esp_rel = meta["esp_rel"]
+                dst = stage_targets.get(esp_rel)
                 if dst is not None:
                     shutil.copy2(raw_dir / asset_name, dst)
+                elif esp_rel in UPDATER_SELF_RELS:
+                    updater_stage[esp_rel] = raw_dir / asset_name
 
-            apply_staged_manifest_dir_to_esp(esp, efi_stage, cfg_stage, manifest)
+            apply_staged_manifest_dir_to_esp(esp, efi_stage, cfg_stage, manifest, updater_stage=updater_stage)
 
         record = {
             "status": "ok",
@@ -604,7 +632,7 @@ def export_xnu_log_to_esp(esp: EspMountManager, disk_dev: str = "/dev/nvme0n1") 
                 _, isc_last = struct.unpack_from("<QQ", e, 32)
                 break
         if isc_last is None:
-            raise RuntimeError("GPT 中未找到 Apple iSC 分区 (69646961-...)")
+            raise RuntimeError("Apple_APFS_ISC partition (69646961-...) not found in GPT")
         ring_lba = isc_last - 2047
         f.seek(ring_lba * 512)
         raw = f.read(2048 * 512)
@@ -631,13 +659,13 @@ def export_xnu_log_to_esp(esp: EspMountManager, disk_dev: str = "/dev/nvme0n1") 
 # ---------------------------------------------------------------------------
 
 MENU_ITEMS = [
-    ("1", "连接 Wi-Fi 网络      · Scan & Connect Wi-Fi"),
-    ("2", "在线检查并增量更新    · Check & Apply OTA Update (GitHub / LAN)"),
-    ("3", "一键回退上一版内核    · Rollback to Previous Kernel (Payloads.prev)"),
-    ("4", "导出上次 macOS 日志   · Export XNU Kernel Log Ring to ESP"),
-    ("5", "切换更新源            · Switch Update Source (GitHub / Mac mini LAN)"),
-    ("6", "重启进入 macOS 27     · Arm BootNext & Reboot to macOS"),
-    ("Q", "关机                  · Power Off"),
+    ("1", "Scan & Connect Wi-Fi Network       (WCN7850 WPA2/WPA3, auto-saved)"),
+    ("2", "Check & Apply Online OTA Update    (GitHub Releases / LAN Server)"),
+    ("3", "Rollback to Previous Kernel        (Restore Payloads.prev / .prev.efi)"),
+    ("4", "Export Last macOS Kernel Log       (Save iSC XNU Log Ring to ESP)"),
+    ("5", "Configure Online Update Source     (GitHub Repo / LAN Server URL)"),
+    ("6", "Reboot into macOS 27               (Arm One-Shot BootNext & Reboot)"),
+    ("Q", "Power Off"),
 ]
 
 
@@ -650,31 +678,31 @@ def format_dashboard_text(esp: EspMountManager, net: dict, batt: Tuple[Optional[
     st_vfs = os.statvfs(esp.path)
     free_mib = (st_vfs.f_bavail * st_vfs.f_frsize) / (1024 * 1024)
     pct, ac = batt
-    batt_str = f"{pct}% ({'AC 已接电源' if ac else '电池供电'})" if pct is not None else "AC Power"
+    batt_str = f"{pct}% ({'AC Online' if ac else 'Battery'})" if pct is not None else "AC Online"
     if net.get("online"):
-        net_str = f"已连接 {net.get('ssid')}  (IP: {net.get('ip')})"
+        net_str = f"Online - {net.get('ssid')}  (IP: {net.get('ip')})"
     else:
-        net_str = f"未连接 ({net.get('state', 'DISCONNECTED')})"
+        net_str = f"Offline ({net.get('state', 'DISCONNECTED')})"
     src = esp.sources_config()
     src_str = (
         f"GitHub Release ({src.get('github_repo')})"
         if src.get("active") != "lan"
-        else f"LAN 直连 ({src.get('lan_url')})"
+        else f"LAN HTTP ({src.get('lan_url')})"
     )
     dev_raw = str(esp.device or esp.path)
     if len(dev_raw) > 20:
         dev_raw = "..." + dev_raw[-17:]
     return [
-        f"设备型号 : Lenovo Yoga Slim 7x (83ED · Snapdragon X Elite)   电源状态 : {batt_str}",
-        f"引导分区 : {dev_raw:<20} (可用 {free_mib:.0f} MiB)   当前内核 : {kc_sha} (.prev: {prev_sha})",
-        f"网络状态 : {net_str}",
-        f"当前源   : {src_str}",
+        f"Device   : Lenovo Yoga Slim 7x (83ED - Snapdragon X Elite)   Power  : {batt_str}",
+        f"Boot ESP : {dev_raw:<20} (Free {free_mib:.0f} MiB)     Kernel : {kc_sha} (.prev: {prev_sha})",
+        f"Network  : {net_str}",
+        f"Source   : {src_str}",
     ]
 
 
 def _prompt_input(stdscr, prompt: str, secret: bool = False, initial: str = "") -> Optional[str]:
     h, w = stdscr.getmaxyx()
-    win_w = min(w - 6, 78)
+    win_w = min(w - 6, 82)
     win_h = 7
     y0 = max(2, (h - win_h) // 2)
     x0 = max(2, (w - win_w) // 2)
@@ -687,7 +715,7 @@ def _prompt_input(stdscr, prompt: str, secret: bool = False, initial: str = "") 
         win.addnstr(1, 2, prompt, win_w - 4, curses.A_BOLD)
         shown = ("*" * len(buf)) if secret else "".join(buf)
         win.addnstr(3, 2, "> " + shown + "_", win_w - 4)
-        win.addnstr(5, 2, "[Enter] 确认   [Esc] 取消", win_w - 4, curses.A_DIM)
+        win.addnstr(5, 2, "[Enter] Confirm   [Esc] Cancel", win_w - 4, curses.A_DIM)
         win.refresh()
         ch = win.get_wch()
         if ch in ("\n", "\r") or ch == curses.KEY_ENTER:
@@ -715,7 +743,7 @@ def _show_modal(stdscr, title: str, lines: Sequence[str], confirm: bool = False)
     max_body = win_h - 5
     for idx, ln in enumerate(lines[:max_body]):
         win.addnstr(2 + idx, 2, ln, win_w - 4)
-    footer = "[Y / Enter] 确认执行    [N / Esc] 取消返回" if confirm else "[Enter / 任意键] 返回主菜单"
+    footer = "[Y / Enter] Apply Now    [N / Esc] Cancel" if confirm else "[Enter / Any Key] Back to Menu"
     win.addnstr(win_h - 2, 2, footer, win_w - 4, curses.A_REVERSE)
     win.refresh()
     while True:
@@ -730,7 +758,7 @@ def _show_modal(stdscr, title: str, lines: Sequence[str], confirm: bool = False)
 
 def _draw_progress(stdscr, title: str, asset: str, got: int, total: int, mbps: float) -> None:
     h, w = stdscr.getmaxyx()
-    win_w = min(w - 6, 82)
+    win_w = min(w - 6, 84)
     win_h = 8
     y0 = max(2, (h - win_h) // 2)
     x0 = max(2, (w - win_w) // 2)
@@ -739,15 +767,15 @@ def _draw_progress(stdscr, title: str, asset: str, got: int, total: int, mbps: f
     win.border()
     win.addnstr(1, 2, title, win_w - 4, curses.A_BOLD)
     pct = min(100.0, (got * 100.0 / total)) if total > 0 else 100.0
-    bar_w = win_w - 18
+    bar_w = max(10, win_w - 18)
     filled = int(bar_w * pct / 100.0)
     bar = "#" * filled + "-" * (bar_w - filled)
-    win.addnstr(3, 2, f"正在下载: {asset}  ({mbps:.1f} MiB/s)", win_w - 4)
+    win.addnstr(3, 2, f"Downloading: {asset}  ({mbps:.1f} MiB/s)", win_w - 4)
     win.addnstr(4, 2, f"[{bar}] {pct:5.1f}%", win_w - 4)
     win.addnstr(
         5,
         2,
-        f"{got / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MiB  (SHA-256 实时校验中)",
+        f"{got / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MiB  (streaming SHA-256 verification)",
         win_w - 4,
     )
     win.refresh()
@@ -763,7 +791,6 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
         curses.init_pair(2, curses.COLOR_GREEN, -1)
         curses.init_pair(3, curses.COLOR_YELLOW, -1)
 
-    # Auto-reconnect saved Wi-Fi profile on startup if currently offline
     net = NET_MOD.get_network_status()
     if not net.get("online"):
         saved = esp.saved_wifi()
@@ -785,14 +812,14 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
 
-        banner = " Snapdragon Hackintosh · 安装与更新 (X1E Wi-Fi Updater & Recovery) "
+        banner = " Snapdragon Hackintosh - X1E Wi-Fi Updater & Recovery "
         stdscr.addnstr(1, 2, banner, w - 4, curses.A_BOLD | (curses.color_pair(1) if curses.has_colors() else 0))
-        stdscr.addnstr(2, 2, "─" * min(w - 4, 92), w - 4)
+        stdscr.addnstr(2, 2, "-" * min(w - 4, 90), w - 4)
 
         dash = format_dashboard_text(esp, net, batt)
         for i, ln in enumerate(dash):
             stdscr.addnstr(3 + i, 3, ln, w - 6)
-        stdscr.addnstr(8, 2, "─" * min(w - 4, 92), w - 4)
+        stdscr.addnstr(8, 2, "-" * min(w - 4, 90), w - 4)
 
         for idx, (hotkey, label) in enumerate(MENU_ITEMS):
             attr = curses.A_REVERSE | curses.A_BOLD if idx == sel else curses.A_NORMAL
@@ -802,7 +829,7 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
         stdscr.addnstr(
             min(h - 2, 25),
             3,
-            "操作提示: [↑/↓] 选择  [Enter] 执行  [1-6/Q] 快捷键  |  全程不触碰 macOS Data 数据盘与 BootOrder",
+            "Keys: [Up/Down] Select  [Enter] Run  [1-6/Q] Shortcut  |  APFS Data & BootOrder untouched",
             w - 6,
             curses.A_DIM,
         )
@@ -830,21 +857,28 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
         # [1] Scan & Connect Wi-Fi
         if action_idx == 0:
             try:
-                _draw_progress(stdscr, "正在扫描 Wi-Fi 网络...", "WCN7850 2.4G / 5G / 6G", 1, 1, 0.0)
+                _draw_progress(stdscr, "Scanning Wi-Fi networks...", "WCN7850 2.4G / 5G / 6G", 1, 1, 0.0)
                 nets = NET_MOD.scan_networks()
             except Exception as exc:
-                _show_modal(stdscr, "Wi-Fi 扫描失败", [str(exc)])
+                _show_modal(stdscr, "Wi-Fi Scan Failed", [str(exc)])
                 continue
             if not nets:
-                _show_modal(stdscr, "Wi-Fi 扫描结果", ["附近未扫描到可见的 Wi-Fi 网络。"])
+                _show_modal(stdscr, "Wi-Fi Scan Results", ["No visible Wi-Fi networks found nearby."])
                 continue
-            lines = [
-                f"  [{i+1}] {'▂▄▆█'[:max(1, n['signal'])]:<4} {'[加密]' if n['secure'] else '[开放]'}  {n['ssid']} ({n['dbm']} dBm)"
-                for i, n in enumerate(nets[:12])
-            ]
+            bars = ("*", "**", "***", "****")
+            top_list = ", ".join(f"{i+1}:{n['ssid']}" for i, n in enumerate(nets[:5]))
+            _show_modal(
+                stdscr,
+                f"Found {len(nets)} Wi-Fi Network(s) - Press Enter to Select",
+                [
+                    f"  [{i+1:>2}] {bars[min(3, max(0, n['signal'] - 1))]:<4} {'[WPA]' if n['secure'] else '[OPEN]'}  {n['ssid']} ({n['dbm']} dBm)"
+                    for i, n in enumerate(nets[:12])
+                ],
+                confirm=False,
+            )
             pick_str = _prompt_input(
                 stdscr,
-                f"扫描到 {len(nets)} 个网络 ({' / '.join(n['ssid'] for n in nets[:3])}...)，输入序号 1-{min(12, len(nets))} 或直接输 SSID:",
+                f"Enter # (1-{min(12, len(nets))}) or SSID ({top_list[:48]}):",
                 secret=False,
                 initial="1",
             )
@@ -858,20 +892,24 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
             saved_psk = esp.saved_wifi().get(ssid, "")
             psk = ""
             if secure:
-                entered = _prompt_input(stdscr, f"输入 [{ssid}] 的 Wi-Fi 密码:", secret=True, initial=saved_psk)
+                entered = _prompt_input(stdscr, f"Password for [{ssid}]:", secret=True, initial=saved_psk)
                 if entered is None:
                     continue
                 psk = entered
-            _draw_progress(stdscr, f"正在连接 {ssid}...", "WPA2/WPA3 认证 + DHCP + 时间同步", 1, 2, 0.0)
+            _draw_progress(stdscr, f"Connecting to {ssid}...", "WPA2/WPA3 auth + DHCP + UTC clock sync", 1, 2, 0.0)
             ok, info = NET_MOD.connect_wifi(ssid, psk)
             if ok:
                 try:
                     esp.save_wifi_profile(ssid, psk)
                 except Exception:
                     pass
-                _show_modal(stdscr, "Wi-Fi 连接成功", [f"已连接至: {ssid}", f"IPv4 地址: {info}", "密码已加密保存至 ESP，下次进入更新模式将自动重连。"])
+                _show_modal(
+                    stdscr,
+                    "Wi-Fi Connected",
+                    [f"SSID     : {ssid}", f"IPv4     : {info}", "Saved to ESP Updater/wifi.json for automatic reconnect."],
+                )
             else:
-                _show_modal(stdscr, "Wi-Fi 连接失败", [f"网络: {ssid}", f"原因: {info}"])
+                _show_modal(stdscr, "Wi-Fi Connection Failed", [f"SSID   : {ssid}", f"Reason : {info}"])
 
         # [2] Online Check & Apply Incremental Update
         elif action_idx == 1:
@@ -879,85 +917,85 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
             if pct is not None and pct < 25 and not ac:
                 _show_modal(
                     stdscr,
-                    "电量过低保护",
-                    [f"当前电量 {pct}% 且未接充电器。", "为防止写盘中途断电，请接上 USB-C 充电器（或电量 ≥ 25%）后再更新。"],
+                    "Low Battery Write Guard",
+                    [f"Battery is at {pct}% without AC power.", "Connect USB-C charger (or charge >= 25%) before updating ESP."],
                 )
                 continue
             if not net.get("online"):
-                _show_modal(stdscr, "尚未联网", ["请先按 [1] 连接 Wi-Fi（或插入 USB-C 有线网卡）后再检查在线更新。"])
+                _show_modal(stdscr, "Network Offline", ["Press [1] to connect Wi-Fi (or plug in USB-C Ethernet) first."])
                 continue
             try:
-                _draw_progress(stdscr, "正在连接更新源...", "获取 update-manifest.json", 1, 2, 0.0)
+                _draw_progress(stdscr, "Checking update source...", "Fetching update-manifest.json", 1, 2, 0.0)
                 manifest, urls, src_label = resolve_remote_manifest(esp.sources_config())
                 rows = compute_ota_delta(esp, manifest)
             except (urllib.error.URLError, RuntimeError, ValueError, OSError, ISC_MOD.IscOtaError) as exc:
-                _show_modal(stdscr, "获取更新清单失败", [str(exc)])
+                _show_modal(stdscr, "Failed Fetching Update Manifest", [str(exc)])
                 continue
 
             changed = [r for r in rows if r["status"] != "unchanged"]
             plan_lines = [
-                f"更新源   : {src_label}",
-                f"远端版本 : {manifest.get('version', '?')} (commit {manifest.get('commit', '?')}, profile {manifest.get('profile', 'legacy')})",
+                f"Source  : {src_label}",
+                f"Version : {manifest.get('version', '?')} (commit {manifest.get('commit', '?')}, profile {manifest.get('profile', 'legacy')})",
                 "",
             ]
             for r in rows:
                 o_s = r["old_sha"][:10] if r["old_sha"] else "-"
                 n_s = r["new_sha"][:10]
                 plan_lines.append(
-                    f"  [{r['status']:<9}] {r['esp_rel']:<34} {o_s} -> {n_s} ({r['size']/(1024*1024):.2f} MiB)"
+                    f"  [{r['status']:<9}] {r['esp_rel']:<36} {o_s} -> {n_s} ({r['size']/(1024*1024):.2f} MiB)"
                 )
             if not manifest.get("includes_private_sidecars"):
-                plan_lines.append("  [preserve ] Payloads/kc-x1e.macho.{adt,trustcache}  (自动保留本机身份与信任缓存)")
+                plan_lines.append("  [preserve ] Payloads/kc-x1e.macho.{adt,trustcache}  (keep local identity & trustcache)")
 
             if not changed:
                 plan_lines.append("")
-                plan_lines.append("当前 ESP 上所有引导与内核文件已是最新 SHA-256，无需更新！")
-                _show_modal(stdscr, "已是最新版本", plan_lines, confirm=False)
+                plan_lines.append("All ESP boot and kernel components already match the latest SHA-256!")
+                _show_modal(stdscr, "Already Up to Date", plan_lines, confirm=False)
                 continue
 
             dl_mib = sum(r["size"] for r in changed) / (1024 * 1024)
             plan_lines.append("")
-            plan_lines.append(f"需增量下载 {len(changed)} 个文件（共 {dl_mib:.2f} MiB），旧内核将自动备份至 Payloads.prev/。")
-            if not _show_modal(stdscr, "只读增量更新预览 — 确认执行？", plan_lines, confirm=True):
+            plan_lines.append(f"Will download {len(changed)} changed file(s) ({dl_mib:.2f} MiB); current kernel rotates to Payloads.prev/.")
+            if not _show_modal(stdscr, "Incremental OTA Plan - Apply Now?", plan_lines, confirm=True):
                 continue
 
             try:
-                plan = download_and_apply_ota(
+                download_and_apply_ota(
                     esp,
                     manifest,
                     urls,
                     on_progress=lambda name, g, t, spd: _draw_progress(
-                        stdscr, f"正在下载并校验更新 ({src_label})", name, g, t, spd
+                        stdscr, f"Applying OTA ({src_label})", name, g, t, spd
                     ),
                 )
                 _show_modal(
                     stdscr,
-                    "无损增量更新完成！",
+                    "OTA Update Complete!",
                     [
-                        f"已原子更新 ESP 组件，全部通过 DarwinBoot 预检与 SHA-256 回读核验。",
-                        f"上一版可用内核已轮转至 Payloads.prev/（开机菜单可选 macos-prev 一键回退）。",
-                        "APFS Data 数据盘与 UEFI BootOrder 均未改动。现在可按 [6] 重启进入 macOS！",
+                        "All changed ESP components passed DarwinBoot preflight & SHA-256 read-back verification.",
+                        "Previous working kernel rotated to Payloads.prev/ (boot menu entry: macos-prev).",
+                        "APFS Data & UEFI BootOrder untouched. Press [6] to reboot into macOS 27!",
                     ],
                 )
             except Exception as exc:
-                _show_modal(stdscr, "更新中止（原系统保持完好）", [str(exc)])
+                _show_modal(stdscr, "Update Aborted (Existing ESP Kept Intact)", [str(exc)])
 
         # [3] Rollback ESP from Payloads.prev
         elif action_idx == 2:
             prev_dir = esp.unixnu_dir / "Payloads.prev"
             if not UPDATE_MOD.coherent_kernel_set_exists(prev_dir):
-                _show_modal(stdscr, "无可用回退快照", [f"{prev_dir} 中尚未保存上一版内核快照。"])
+                _show_modal(stdscr, "No Fallback Snapshot Found", [f"No previous kernel snapshot in {prev_dir}."])
                 continue
             cur_sha = UPDATE_MOD.sha256_file(esp.unixnu_dir / "Payloads" / "kc-x1e.macho")[:12]
             prv_sha = UPDATE_MOD.sha256_file(prev_dir / "kc-x1e.macho")[:12]
             if not _show_modal(
                 stdscr,
-                "确认回退到上一版内核？",
+                "Confirm Rollback to Previous Kernel?",
                 [
-                    f"当前内核 SHA-256 : {cur_sha}",
-                    f"回退目标 SHA-256 : {prv_sha} (Payloads.prev/kc-x1e.macho*)",
+                    f"Current kernel SHA-256  : {cur_sha}",
+                    f"Rollback target SHA-256 : {prv_sha} (Payloads.prev/kc-x1e.macho*)",
                     "",
-                    "确认后将以 .NEW 原子写入方式恢复上一版完整内核套件并做 SHA-256 回读校验。",
+                    "Restores previous coherent kernel set atomically via .NEW + SHA-256 read-back verification.",
                 ],
                 confirm=True,
             ):
@@ -976,9 +1014,9 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
                     if hasattr(os, "sync"):
                         os.sync()
                     esp.remount(False)
-                _show_modal(stdscr, "回退成功", [f"已原子恢复内核至 {prv_sha}（SHA-256 已校验）。"])
+                _show_modal(stdscr, "Rollback Complete", [f"Atomically restored kernel to {prv_sha} (SHA-256 verified)."])
             except Exception as exc:
-                _show_modal(stdscr, "回退失败", [str(exc)])
+                _show_modal(stdscr, "Rollback Failed", [str(exc)])
 
         # [4] Export XNU Log Ring
         elif action_idx == 3:
@@ -986,18 +1024,18 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
                 saved_p, tail_lines = export_xnu_log_to_esp(esp)
                 _show_modal(
                     stdscr,
-                    f"已导出内核日志 -> {saved_p.relative_to(esp.path)}",
-                    ["--- 最近 15 行日志摘要 ---", *tail_lines[-15:]],
+                    f"Exported XNU Log -> {saved_p.relative_to(esp.path)}",
+                    ["--- Last 15 lines of XNU log ring ---", *tail_lines[-15:]],
                 )
             except Exception as exc:
-                _show_modal(stdscr, "导出日志失败", [str(exc)])
+                _show_modal(stdscr, "Export XNU Log Failed", [str(exc)])
 
         # [5] Configure Update Source (GitHub / LAN)
         elif action_idx == 4:
             cfg = esp.sources_config()
             choice = _prompt_input(
                 stdscr,
-                "输入 1 选择 GitHub Release 源，输入 2 选择局域网 Mac mini 直连源:",
+                "Enter 1 for GitHub Releases, or 2 for LAN HTTP Server:",
                 initial="1" if cfg.get("active") != "lan" else "2",
             )
             if not choice:
@@ -1005,7 +1043,7 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
             if choice.strip() == "2":
                 url = _prompt_input(
                     stdscr,
-                    "输入局域网更新服务地址 (在开发机上运行 publish_release.py serve):",
+                    "Enter LAN HTTP Server URL (e.g. http://192.168.1.100:8765):",
                     initial=cfg.get("lan_url", "http://192.168.1.100:8765"),
                 )
                 if url:
@@ -1015,7 +1053,7 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
             else:
                 repo = _prompt_input(
                     stdscr,
-                    "输入 GitHub 仓库名 (owner/repo):",
+                    "Enter GitHub repository (owner/repo):",
                     initial=cfg.get("github_repo", "sqlsec/Snapdragon-Hackintosh"),
                 )
                 if repo:
@@ -1040,7 +1078,7 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
 
 
 def render_static_preview(esp: EspMountManager) -> str:
-    """Render a deterministic text preview of the main screen (used for host tests & screenshots)."""
+    """Render a deterministic pure-ASCII text preview of the main screen."""
     saved_dev = esp.device
     if esp.device is None:
         esp.device = "/dev/nvme0n1p4"
@@ -1050,17 +1088,17 @@ def render_static_preview(esp: EspMountManager) -> str:
     finally:
         esp.device = saved_dev
     out = [
-        " Snapdragon Hackintosh · 安装与更新 (X1E Wi-Fi Updater & Recovery)",
-        " " + "─" * 86,
+        " Snapdragon Hackintosh - X1E Wi-Fi Updater & Recovery",
+        " " + "-" * 86,
         *[f"  {ln}" for ln in dash],
-        " " + "─" * 86,
+        " " + "-" * 86,
         "",
     ]
     for idx, (hk, label) in enumerate(MENU_ITEMS):
         marker = " > " if idx == 1 else "   "
         out.append(f" {marker}[{hk}]  {label}")
         out.append("")
-    out.append("  操作提示: [↑/↓] 选择  [Enter] 执行  [1-6/Q] 快捷键  |  全程不触碰 macOS Data 数据盘与 BootOrder")
+    out.append("  Keys: [Up/Down] Select  [Enter] Run  [1-6/Q] Shortcut  |  APFS Data & BootOrder untouched")
     return "\n".join(out) + "\n"
 
 
@@ -1091,6 +1129,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if hasattr(os, "sync"):
         os.sync()
     if (platform.system() == "Linux" and os.getpid() == 1) or os.environ.get("X1E_RAM_UPDATER") == "1":
+        try:
+            Path("/run/x1e-action").write_text(next_action, encoding="utf-8")
+        except OSError:
+            pass
         cmd = ["poweroff", "-f"] if next_action == "poweroff" else ["reboot", "-f"]
         subprocess.run(cmd, check=False)
     return 0

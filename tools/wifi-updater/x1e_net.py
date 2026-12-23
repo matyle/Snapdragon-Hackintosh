@@ -165,7 +165,7 @@ def signal_bars(dbm: int) -> int:
 def scan_networks() -> List[dict]:
     ifname = find_wifi_interface()
     if not ifname:
-        raise RuntimeError("未检测到无线网卡 (WCN7850 ath12k interface not ready)")
+        raise RuntimeError("No Wi-Fi interface detected (WCN7850 ath12k not ready)")
     wpa = Supplicant(ifname)
     try:
         wpa.request("ATTACH")

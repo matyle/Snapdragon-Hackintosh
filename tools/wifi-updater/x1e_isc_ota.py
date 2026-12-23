@@ -30,6 +30,7 @@ import json
 import os
 import secrets
 import struct
+import sys
 import tarfile
 import time
 import uuid
@@ -68,10 +69,62 @@ assert CHUNK_DATA_CAP == 4064
 MAILBOX_FILENAME = ".x1e-ota-mailbox.bin"
 PAYLOAD_CHUNKS_FILENAME = ".x1e-ota-payload.chunks"
 STAGE_META_FILENAME = ".x1e-ota-meta.json"
+STAGE_SUBDIR_NAME = ".x1e-ota"
 
 
 class IscOtaError(RuntimeError):
     """Raised when staging, scanning, reassembly, or manifest verification fails."""
+
+
+def extract_kc_kernel_uuid(data: bytes) -> Optional[str]:
+    """Extract the uppercase `LC_UUID` string of `com.apple.kernel` from an `MH_FILESET` Mach-O KC.
+
+    Matches `sysctl -n kern.uuid` inside the booted macOS system so single-machine online checks
+    know with ground-truth certainty whether the running XNU kernel already matches a release.
+    """
+    if len(data) < 32:
+        return None
+    magic, _cpu, _sub, filetype, ncmds, _sz, _fl, _rsv = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != 0xFEEDFACF:
+        return None
+
+    def _find_lc_uuid(off_hdr: int) -> Optional[str]:
+        if off_hdr + 32 > len(data):
+            return None
+        mg, _, _, _, nc, _, _, _ = struct.unpack_from("<IIIIIIII", data, off_hdr)
+        if mg != 0xFEEDFACF:
+            return None
+        pos = off_hdr + 32
+        for _ in range(nc):
+            if pos + 8 > len(data):
+                break
+            cmd, cmdsz = struct.unpack_from("<II", data, pos)
+            if cmdsz < 8 or pos + cmdsz > len(data):
+                break
+            if cmd == 0x1B and cmdsz >= 24:  # LC_UUID
+                return str(uuid.UUID(bytes=data[pos + 8 : pos + 24])).upper()
+            pos += cmdsz
+        return None
+
+    if filetype == 0x0C:  # MH_FILESET
+        pos = 32
+        for _ in range(ncmds):
+            if pos + 8 > len(data):
+                break
+            cmd, cmdsz = struct.unpack_from("<II", data, pos)
+            if cmdsz < 8 or pos + cmdsz > len(data):
+                break
+            if cmd == 0x80000035 and cmdsz >= 32:  # LC_FILESET_ENTRY
+                _vmaddr, fileoff, str_off, _r = struct.unpack_from("<QQII", data, pos + 8)
+                if str_off < cmdsz:
+                    end_s = data.find(b"\x00", pos + str_off, pos + cmdsz)
+                    raw_id = data[pos + str_off : (end_s if end_s != -1 else pos + cmdsz)]
+                    if raw_id == b"com.apple.kernel":
+                        found = _find_lc_uuid(fileoff)
+                        if found:
+                            return found
+            pos += cmdsz
+    return _find_lc_uuid(0)
 
 
 @dataclass(frozen=True)
@@ -205,6 +258,16 @@ def encode_payload_chunks(payload: bytes, request_id: bytes) -> Tuple[bytes, int
 # macOS Userland Staging into `/Volumes/iSCBase/`
 # ---------------------------------------------------------------------------
 
+def resolve_isc_writable_dir(isc_dir: Path) -> Path:
+    """Use `<isc_dir>/.x1e-ota/` when present (allows unprivileged macOS user writes when
+    `/Volumes/iSCBase` root is owned by UID 1000/root); otherwise use `isc_dir` directly.
+    """
+    sub = isc_dir / STAGE_SUBDIR_NAME
+    if sub.is_dir():
+        return sub
+    return isc_dir
+
+
 def _fsync_write_atomic(dst: Path, data: bytes) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.parent / f"{dst.name}.tmp.{os.getpid()}"
@@ -212,6 +275,13 @@ def _fsync_write_atomic(dst: Path, data: bytes) -> None:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+        if sys.platform == "darwin":
+            try:
+                import fcntl
+
+                fcntl.fcntl(f.fileno(), getattr(fcntl, "F_FULLFSYNC", 51))
+            except OSError:
+                pass
     os.replace(tmp, dst)
     try:
         dfd = os.open(str(dst.parent), os.O_RDONLY)
@@ -225,25 +295,29 @@ def _fsync_write_atomic(dst: Path, data: bytes) -> None:
 
 def _next_monotonic_seq(isc_dir: Path) -> int:
     prev_seq = 0
-    mbox_p = isc_dir / MAILBOX_FILENAME
-    if mbox_p.is_file():
-        try:
-            parsed = unpack_mailbox_block(mbox_p.read_bytes()[:BLOCK_SIZE])
-            if parsed:
-                prev_seq = parsed.seq
-        except OSError:
-            pass
+    for d in (isc_dir, isc_dir / STAGE_SUBDIR_NAME):
+        mbox_p = d / MAILBOX_FILENAME
+        if mbox_p.is_file():
+            try:
+                parsed = unpack_mailbox_block(mbox_p.read_bytes()[:BLOCK_SIZE])
+                if parsed and parsed.seq > prev_seq:
+                    prev_seq = parsed.seq
+            except OSError:
+                pass
     now_us = time.time_ns() // 1_000
     return max(prev_seq + 1, now_us)
 
 
 def cleanup_isc_dir(isc_dir: Path) -> List[str]:
     removed: List[str] = []
-    for name in (MAILBOX_FILENAME, PAYLOAD_CHUNKS_FILENAME, STAGE_META_FILENAME):
-        p = isc_dir / name
-        if p.exists() or p.is_symlink():
-            p.unlink()
-            removed.append(name)
+    for d in (isc_dir, isc_dir / STAGE_SUBDIR_NAME):
+        if not d.is_dir():
+            continue
+        for name in (MAILBOX_FILENAME, PAYLOAD_CHUNKS_FILENAME, STAGE_META_FILENAME):
+            p = d / name
+            if p.exists() or p.is_symlink():
+                p.unlink()
+                removed.append(str(p.relative_to(isc_dir)))
     return removed
 
 
@@ -303,8 +377,9 @@ def stage_ota_tar_to_isc_dir(
             f"have {avail / (1024 * 1024):.1f} MiB"
         )
 
+    wdir = resolve_isc_writable_dir(isc_dir)
     cleanup_isc_dir(isc_dir)
-    _fsync_write_atomic(isc_dir / PAYLOAD_CHUNKS_FILENAME, chunks_blob)
+    _fsync_write_atomic(wdir / PAYLOAD_CHUNKS_FILENAME, chunks_blob)
 
     mbox = IscMailbox(
         seq=seq,
@@ -316,7 +391,7 @@ def stage_ota_tar_to_isc_dir(
         target_entry_id=target_entry_id,
     )
     # Write 4 identical 4 KiB blocks (16 KiB) to ensure multi-block physical APFS extent allocation
-    _fsync_write_atomic(isc_dir / MAILBOX_FILENAME, pack_mailbox_block(mbox) * 4)
+    _fsync_write_atomic(wdir / MAILBOX_FILENAME, pack_mailbox_block(mbox) * 4)
 
     meta = {
         "seq": mbox.seq,
@@ -330,7 +405,7 @@ def stage_ota_tar_to_isc_dir(
         **(meta_extra or {}),
     }
     _fsync_write_atomic(
-        isc_dir / STAGE_META_FILENAME,
+        wdir / STAGE_META_FILENAME,
         (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
     return mbox
@@ -342,6 +417,7 @@ def stage_boot_once_to_isc_dir(isc_dir: Path, target_entry_id: str) -> IscMailbo
         raise IscOtaError(f"iSC staging mount directory does not exist: {isc_dir}")
     seq = _next_monotonic_seq(isc_dir)
     req_id = secrets.token_bytes(16)
+    wdir = resolve_isc_writable_dir(isc_dir)
     cleanup_isc_dir(isc_dir)
     mbox = IscMailbox(
         seq=seq,
@@ -352,7 +428,7 @@ def stage_boot_once_to_isc_dir(isc_dir: Path, target_entry_id: str) -> IscMailbo
         payload_sha256=b"\x00" * 32,
         target_entry_id=target_entry_id,
     )
-    _fsync_write_atomic(isc_dir / MAILBOX_FILENAME, pack_mailbox_block(mbox) * 4)
+    _fsync_write_atomic(wdir / MAILBOX_FILENAME, pack_mailbox_block(mbox) * 4)
     meta = {
         "seq": mbox.seq,
         "request_id": mbox.request_id_hex,
@@ -361,7 +437,7 @@ def stage_boot_once_to_isc_dir(isc_dir: Path, target_entry_id: str) -> IscMailbo
         "staged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     _fsync_write_atomic(
-        isc_dir / STAGE_META_FILENAME,
+        wdir / STAGE_META_FILENAME,
         (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
     return mbox
@@ -390,8 +466,12 @@ def locate_isc_byte_range(source: Path) -> Tuple[Path, int, int]:
                     return source, first_lba * 512, (last_lba - first_lba + 1) * 512
             raise IscOtaError(f"{source}: GPT does not contain an Apple_APFS_ISC partition ({ISC_PART_GUID})")
 
-        end = f.seek(0, os.SEEK_END)
-        return source, 0, end
+        try:
+            end = f.seek(0, os.SEEK_END)
+        except OSError:
+            end = 0
+        # On Darwin raw/block devices (`/dev/rdiskXsY`), SEEK_END returns 0 -> -1 signals streaming until EOF
+        return source, 0, (end if end > 0 else -1)
 
 
 def scan_isc_best_mailbox(source: Path) -> Optional[IscMailbox]:
@@ -399,14 +479,16 @@ def scan_isc_best_mailbox(source: Path) -> Optional[IscMailbox]:
     dev_path, start_byte, length_bytes = locate_isc_byte_range(source)
     best: Optional[IscMailbox] = None
     with open(dev_path, "rb") as f:
-        f.seek(start_byte)
-        rem = length_bytes - (length_bytes % BLOCK_SIZE)
-        while rem >= BLOCK_SIZE:
-            to_read = min(SCAN_WINDOW, rem)
+        if start_byte > 0:
+            f.seek(start_byte)
+        rem = (length_bytes - (length_bytes % BLOCK_SIZE)) if length_bytes >= 0 else None
+        while rem is None or rem >= BLOCK_SIZE:
+            to_read = SCAN_WINDOW if rem is None else min(SCAN_WINDOW, rem)
             buf = f.read(to_read)
             if len(buf) < BLOCK_SIZE:
                 break
-            rem -= len(buf)
+            if rem is not None:
+                rem -= len(buf)
             search_pos = 0
             while True:
                 hit = buf.find(MBOX_MAGIC, search_pos)
@@ -435,14 +517,16 @@ def reassemble_ota_tar_from_isc(source: Path, mbox: IscMailbox) -> bytes:
     needle = CHUNK_MAGIC + mbox.request_id  # 24-byte exact prefix filter
 
     with open(dev_path, "rb") as f:
-        f.seek(start_byte)
-        rem = length_bytes - (length_bytes % BLOCK_SIZE)
-        while rem >= BLOCK_SIZE and len(found_chunks) < mbox.total_chunks:
-            to_read = min(SCAN_WINDOW, rem)
+        if start_byte > 0:
+            f.seek(start_byte)
+        rem = (length_bytes - (length_bytes % BLOCK_SIZE)) if length_bytes >= 0 else None
+        while (rem is None or rem >= BLOCK_SIZE) and len(found_chunks) < mbox.total_chunks:
+            to_read = SCAN_WINDOW if rem is None else min(SCAN_WINDOW, rem)
             buf = f.read(to_read)
             if len(buf) < BLOCK_SIZE:
                 break
-            rem -= len(buf)
+            if rem is not None:
+                rem -= len(buf)
             search_pos = 0
             while True:
                 hit = buf.find(needle, search_pos)

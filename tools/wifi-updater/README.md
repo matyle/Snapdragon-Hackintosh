@@ -47,27 +47,26 @@ python3 tools/wifi-updater/build_ram_updater.py \
   powershell -ExecutionPolicy Bypass -File .\install-wifi-updater.ps1
   ```
 
-## 3. macOS Online Updates & SSH Remote Updates (`remote_ota.py`)
+## 3. Standalone macOS Online Updates (`remote_ota.py` / `x1e-ota`)
+
+After the one-time ESP Recovery install above, daily updates and recovery need **zero other computers and zero other OSes**:
 
 ```bash
-# A. Check online for new GitHub Releases (inside Yoga macOS or with --target <user>@<yoga-host>)
-python3 tools/wifi-updater/remote_ota.py check \
-  --github-repo <owner>/Snapdragon-Hackintosh
+# 0. Save your default GitHub Release repository once (~/.config/x1e-ota/config.json)
+python3 tools/wifi-updater/remote_ota.py config --github-repo <owner>/Snapdragon-Hackintosh
+
+# A. Check online for new releases (compares remote kernel LC_UUID vs running `kern.uuid`)
+python3 tools/wifi-updater/remote_ota.py check
 
 # B. Download, preflight-verify, stage to /Volumes/iSCBase, and auto-reboot to apply
 #    (Omit --execute first to inspect the read-only dry-run plan)
-python3 tools/wifi-updater/remote_ota.py update \
-  --github-repo <owner>/Snapdragon-Hackintosh \
-  --execute --reboot
+python3 tools/wifi-updater/remote_ota.py update --execute --reboot
 
-# C. Push a freshly compiled kernel/bootloader over SSH from another Mac/PC
-python3 tools/wifi-updater/remote_ota.py update \
-  --from-local-build --efi-dir build/efi --kc-dir build/kc \
-  --target <user>@<yoga-host> \
-  --execute --reboot
+# C. Reboot once directly into the On-ESP Wi-Fi Recovery TUI (`x1e-updater`)
+python3 tools/wifi-updater/remote_ota.py recovery --execute --reboot
 
-# D. One-shot boot into previous kernel (`macos-prev`) or Recovery TUI (`x1e-updater`)
-python3 tools/wifi-updater/remote_ota.py boot-once macos-prev --execute --reboot
+# D. Reboot once into the previous fallback kernel (`macos-prev`)
+python3 tools/wifi-updater/remote_ota.py rollback --execute --reboot
 ```
 
 ## 4. Publish or Serve OTA Releases (`publish_release.py`)

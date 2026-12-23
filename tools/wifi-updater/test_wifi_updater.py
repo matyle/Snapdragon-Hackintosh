@@ -180,6 +180,11 @@ def test_wifi_recovery_online_pull_and_rollback():
 
             preview = UI.render_static_preview(esp_mgr)
             assert "Snapdragon Hackintosh" in preview
+            # Ensure 100% pure ASCII in on-device RAM Linux Recovery UI so bare-metal fbcon never renders blank/garbled glyphs!
+            for fname in ("x1e_updater_ui.py", "x1e_net.py"):
+                src_txt = (ROOT / "tools/wifi-updater" / fname).read_text(encoding="utf-8")
+                bad_chars = sorted({ch for ch in src_txt if ord(ch) >= 128})
+                assert not bad_chars, f"{fname} contains non-ASCII chars incompatible with Linux fbcon: {bad_chars}"
 
             # Verify Recovery one-click rollback restores v1 cleanly
             TU.MOD.rollback_esp(

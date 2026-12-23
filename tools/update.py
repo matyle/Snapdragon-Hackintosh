@@ -60,7 +60,7 @@ UPDATER_KERNEL_REL = "Updater/vmlinuz"
 UPDATER_INITRD_REL = "Updater/initramfs.img"
 UPDATER_DTB_REL = "Updater/x1e80100-lenovo-yoga-slim7x.dtb"
 UPDATER_CMDLINE = (
-    "rdinit=/init console=tty0 clk_ignore_unused pd_ignore_unused "
+    "rdinit=/init console=tty0 fbcon=font:TER16x32 clk_ignore_unused pd_ignore_unused "
     "arm64.nopauth iommu.passthrough=0 deferred_probe_timeout=30"
 )
 TXN_FILENAME = ".update-txn.json"
