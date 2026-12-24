@@ -39,6 +39,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -137,6 +138,53 @@ class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
             allow_insecure_http=self._allow_insecure_http,
         )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_download_to_file(
+    url: str,
+    dest_path: Path,
+    *,
+    timeout: float = 60.0,
+    require_github: bool = False,
+    allow_insecure_http: bool = False,
+    expected_size: int = 0,
+    progress_cb=None,
+) -> int:
+    """Stream-download `url` to `dest_path` in 256 KiB chunks with optional progress callback."""
+    validate_ota_url(url, require_github=require_github, allow_insecure_http=allow_insecure_http)
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "X1E-macOS-Online-Updater/1.0", "Accept": "application/json, application/octet-stream"},
+    )
+    redir = _ValidatedRedirectHandler(
+        require_github=require_github,
+        allow_insecure_http=allow_insecure_http,
+    )
+    if url.startswith("http://"):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), redir)
+    else:
+        ctx = ssl.create_default_context()
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), redir)
+    written = 0
+    last_emit = 0.0
+    with opener.open(req, timeout=timeout) as resp:
+        header_len = resp.headers.get("Content-Length")
+        total = int(header_len) if (header_len and header_len.isdigit()) else int(expected_size or 0)
+        with dest_path.open("wb") as fh:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                written += len(chunk)
+                if progress_cb is not None:
+                    now = time.monotonic()
+                    if now - last_emit >= 0.30:
+                        progress_cb(written, total)
+                        last_emit = now
+        if progress_cb is not None:
+            progress_cb(written, total or written)
+    return written
 
 
 def _http_get(
@@ -485,13 +533,39 @@ def fetch_ota_bundle_to_dir(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        files_meta = manifest.get("files", {})
+        total_bundle_bytes = sum(int(m.get("size") or 0) for m in files_meta.values())
+        completed_bytes = 0
+        dl_start = time.monotonic()
         for asset_name, url in urls.items():
-            (dest_dir / asset_name).write_bytes(
-                _http_get(url, require_github=require_gh, allow_insecure_http=allow_insecure_http and not require_gh)
+            expected_sz = int(files_meta.get(asset_name, {}).get("size") or 0)
+
+            def _emit_dl_progress(file_done: int, _file_total: int, _name: str = asset_name, _base: int = completed_bytes) -> None:
+                done_all = _base + file_done
+                elapsed = max(time.monotonic() - dl_start, 0.05)
+                speed_mibs = (done_all / (1024 * 1024)) / elapsed
+                pct = min(100.0, (done_all * 100.0 / total_bundle_bytes)) if total_bundle_bytes > 0 else 0.0
+                print(
+                    f"[OTA_PROGRESS] phase=download pct={pct:.1f} "
+                    f"done_mib={done_all / (1024 * 1024):.2f} "
+                    f"total_mib={total_bundle_bytes / (1024 * 1024):.2f} "
+                    f"speed_mib_s={speed_mibs:.2f} file={_name}",
+                    flush=True,
+                )
+
+            written = _http_download_to_file(
+                url,
+                dest_dir / asset_name,
+                require_github=require_gh,
+                allow_insecure_http=allow_insecure_http and not require_gh,
+                expected_size=expected_sz,
+                progress_cb=_emit_dl_progress,
             )
+            completed_bytes += written
     else:
         raise RuntimeError("specify one of --github-repo, --lan-url, --from-local-build, or --from-ota-dir")
 
+    print("[OTA_PROGRESS] phase=verify pct=100.0", flush=True)
     tar_bytes = ISC_MOD.pack_ota_release_dir_to_tar(dest_dir)
     with tempfile.TemporaryDirectory(prefix="x1e-ota-preflight-") as check_td:
         chk = Path(check_td)

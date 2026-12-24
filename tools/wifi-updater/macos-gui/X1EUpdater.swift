@@ -358,8 +358,9 @@ final class UpdaterViewModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.consoleLog += partial
+                self.updatePhaseFromStreamChunk(partial)
                 if self.consoleLog.contains("Closed-Loop Online Update Plan") {
-                    self.phase = .downloadingAndStaging(0.60, "SHA-256 & DarwinBoot 预检通过，正在写入 iSC 启动块...")
+                    self.phase = .downloadingAndStaging(0.84, "SHA-256 & DarwinBoot 预检通过，正在写入 iSC 启动块...")
                 }
                 if self.consoleLog.contains("Staged & read-back verified OTA") {
                     self.phase = .downloadingAndStaging(0.98, "iSC 双重回读校验通过！")
@@ -376,6 +377,38 @@ final class UpdaterViewModel: ObservableObject {
         } else {
             let errLine = out.split(separator: "\n").last.map(String.init) ?? "写入更新失败"
             phase = .failed(errLine)
+        }
+    }
+
+    private func updatePhaseFromStreamChunk(_ chunk: String) {
+        let lines = chunk.split(separator: "\n", omittingEmptySubsequences: true)
+        for rawLine in lines.reversed() {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("[OTA_PROGRESS]") else { continue }
+            var kv: [String: String] = [:]
+            for token in line.dropFirst("[OTA_PROGRESS]".count).split(separator: " ") {
+                let parts = token.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 {
+                    kv[String(parts[0])] = String(parts[1])
+                }
+            }
+            let p = kv["phase"] ?? ""
+            if p == "download" {
+                let pct = Double(kv["pct"] ?? "0") ?? 0
+                let doneMiB = kv["done_mib"] ?? "0"
+                let totalMiB = kv["total_mib"] ?? "?"
+                let speed = kv["speed_mib_s"] ?? "0"
+                let file = kv["file"] ?? ""
+                let mapped = min(0.75, max(0.05, 0.05 + 0.70 * (pct / 100.0)))
+                phase = .downloadingAndStaging(
+                    mapped,
+                    "正在下载 \(file)：\(doneMiB) / \(totalMiB) MiB（\(String(format: "%.0f", pct))%，\(speed) MiB/s）"
+                )
+                return
+            } else if p == "verify" {
+                phase = .downloadingAndStaging(0.78, "下载完成，正在校验 SHA-256 与 DarwinBoot 完整性...")
+                return
+            }
         }
     }
 
