@@ -59,18 +59,23 @@ python3 tools/wifi-updater/build_ram_updater.py \
 
 ## 3. Standalone macOS Online Updates (`remote_ota.py` / `x1e-ota`)
 
-After the one-time ESP Recovery install above, daily updates and recovery need **zero other computers and zero other OSes**:
+After the one-time ESP Recovery install above, daily updates and recovery need **zero other computers and zero other OSes**. Two online channels are supported against `sqlsec/Snapdragon-Hackintosh` by default:
+- **`stable` (default)**: official tagged GitHub Releases (`/releases/latest`).
+- **`dev`**: pre-release preview builds merged into `main` or `dev` branch before an official release is cut (early access to new features/fixes, may contain bugs; roll back anytime via `rollback` / `macos-prev`).
 
 ```bash
-# 0. Save your default GitHub Release repository once (~/.config/x1e-ota/config.json)
-python3 tools/wifi-updater/remote_ota.py config --github-repo <owner>/Snapdragon-Hackintosh
+# 0. View or switch default repository / channel (~/.config/x1e-ota/config.json)
+python3 tools/wifi-updater/remote_ota.py config --github-repo sqlsec/Snapdragon-Hackintosh --channel stable
+python3 tools/wifi-updater/remote_ota.py config --channel dev
 
 # A. Check online for new releases (auto-detects /System/Volumes/iSCPreboot or /Volumes/iSCBase)
 python3 tools/wifi-updater/remote_ota.py check
+python3 tools/wifi-updater/remote_ota.py check --channel dev
 
 # B. Download, preflight-verify, stage to iSC, and auto-reboot to apply
 #    (Omit --execute first to inspect the read-only dry-run plan)
 python3 tools/wifi-updater/remote_ota.py update --execute --reboot
+python3 tools/wifi-updater/remote_ota.py update --channel dev --execute --reboot
 
 # C. Reboot once directly into the On-ESP Wi-Fi Recovery TUI (`x1e-updater`)
 python3 tools/wifi-updater/remote_ota.py recovery --execute --reboot
@@ -82,10 +87,17 @@ python3 tools/wifi-updater/remote_ota.py rollback --execute --reboot
 ## 4. Publish or Serve OTA Releases (`publish_release.py`)
 
 ```bash
-# Publish privacy-safe OTA assets to GitHub Releases
+# Publish an official Stable OTA Release to GitHub Releases
 python3 tools/wifi-updater/publish_release.py github \
-  --repo <owner>/Snapdragon-Hackintosh \
-  --tag v2026.12.23
+  --repo sqlsec/Snapdragon-Hackintosh \
+  --channel stable \
+  --tag v2026.12.24
+
+# Publish or update the rolling Dev Preview pre-release (`dev-latest`) from `main` or `dev` branch
+python3 tools/wifi-updater/publish_release.py github \
+  --repo sqlsec/Snapdragon-Hackintosh \
+  --channel dev \
+  --branch dev
 
 # Or serve on a trusted local network (clients must pass --allow-insecure-http for http://)
 python3 tools/wifi-updater/publish_release.py serve --port 8765

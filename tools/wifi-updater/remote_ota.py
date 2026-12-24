@@ -66,6 +66,8 @@ PUB_MOD = importlib.util.module_from_spec(PUB_SPEC)
 sys.modules[PUB_SPEC.name] = PUB_MOD
 PUB_SPEC.loader.exec_module(PUB_MOD)
 
+DEFAULT_GITHUB_REPO = "sqlsec/Snapdragon-Hackintosh"
+OTA_CHANNELS = ("stable", "dev")
 ALLOWED_GITHUB_HOSTS = frozenset(
     {
         "github.com",
@@ -79,12 +81,20 @@ USER_CFG_PATH = Path.home() / ".config" / "x1e-ota" / "config.json"
 
 
 def load_user_config() -> dict:
-    defaults = {"github_repo": "sqlsec/Snapdragon-Hackintosh", "lan_url": "", "allow_insecure_http": False}
+    defaults = {
+        "github_repo": DEFAULT_GITHUB_REPO,
+        "channel": "stable",
+        "lan_url": "",
+        "allow_insecure_http": False,
+    }
     if not USER_CFG_PATH.is_file():
         return defaults
     try:
         data = json.loads(USER_CFG_PATH.read_text(encoding="utf-8"))
-        return {**defaults, **data} if isinstance(data, dict) else defaults
+        merged = {**defaults, **data} if isinstance(data, dict) else dict(defaults)
+        if merged.get("channel") not in OTA_CHANNELS:
+            merged["channel"] = "stable"
+        return merged
     except Exception:
         return defaults
 
@@ -286,14 +296,82 @@ print(json.dumps(info))
     return json.loads(out.decode("utf-8"))
 
 
+def select_github_release_for_channel(releases: Sequence[dict], channel: str) -> Optional[dict]:
+    """Select the newest OTA-capable GitHub Release matching `channel` ('stable' or 'dev').
+
+    - `stable`: newest non-draft, non-prerelease formal release containing `update-manifest.json`.
+    - `dev`: newest non-draft release containing `update-manifest.json` across both pre-releases
+      (`main` / `dev` rolling builds) and formal releases, ranked by asset/release update timestamp
+      so rolling tags like `dev-latest` updated via `gh release upload --clobber` rank accurately.
+    """
+    candidates: List[Tuple[str, int, dict]] = []
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        is_pre = bool(rel.get("prerelease"))
+        tag_lower = str(rel.get("tag_name") or "").lower()
+        if channel == "stable" and is_pre:
+            continue
+        manifest_asset = next(
+            (a for a in rel.get("assets", []) if isinstance(a, dict) and a.get("name") == "update-manifest.json"),
+            None,
+        )
+        if manifest_asset is None:
+            continue
+        ts_candidates = [
+            str(manifest_asset.get("updated_at") or ""),
+            str(manifest_asset.get("created_at") or ""),
+            str(rel.get("published_at") or ""),
+            str(rel.get("created_at") or ""),
+        ]
+        best_ts = max(ts_candidates)
+        dev_bonus = 1 if (is_pre or tag_lower.startswith(("dev", "main", "nightly"))) else 0
+        candidates.append((best_ts, dev_bonus, rel))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
+def is_target_up_to_date(status_info: dict, manifest: dict, *, requested_channel: str = "stable") -> bool:
+    """Compare remote `manifest` against running macOS kernel UUID AND last applied `kc_sha256`.
+
+    Kext-only incremental builds (`KC_ONLY=1` on `main`/`dev`) keep `com.apple.kernel` `LC_UUID`
+    unchanged while changing `kc-x1e.macho` SHA-256 and `commit`. Checking `kc_sha256` ensures
+    `dev` channel kext updates are detected without requiring `--force`.
+    """
+    run_uuid = status_info.get("running_kernel_uuid")
+    rem_uuid = manifest.get("kernel_uuid")
+    if not run_uuid or not rem_uuid or run_uuid != rem_uuid:
+        return False
+
+    rem_kc_sha = manifest.get("files", {}).get("kc-x1e.macho", {}).get("sha256")
+    staged = status_info.get("staged_meta")
+    applied_kc_sha = (
+        staged.get("kc_sha256")
+        if (isinstance(staged, dict) and staged.get("applied_and_cleaned") and staged.get("kc_sha256"))
+        else None
+    )
+    if rem_kc_sha and applied_kc_sha:
+        return applied_kc_sha == rem_kc_sha
+
+    effective_channel = manifest.get("channel") or requested_channel
+    if effective_channel == "dev" and rem_kc_sha and applied_kc_sha != rem_kc_sha:
+        return False
+    return True
+
+
 def fetch_online_manifest_only(
     *,
     github_repo: Optional[str],
     github_tag: Optional[str],
     lan_url: Optional[str],
     allow_insecure_http: bool = False,
+    channel: str = "stable",
 ) -> Tuple[dict, Dict[str, str], str, str]:
     """Fetch only `update-manifest.json` (~2 KB) for lightweight online `check`."""
+    if channel not in OTA_CHANNELS:
+        raise RuntimeError(f"Unsupported OTA channel {channel!r} (expected one of {OTA_CHANNELS})")
     if lan_url:
         base = lan_url.strip().rstrip("/")
         m_url = f"{base}/update-manifest.json"
@@ -312,20 +390,34 @@ def fetch_online_manifest_only(
         repo = github_repo.strip()
         if not repo or "/" not in repo or any(c in repo for c in ("?", "#", "\\", "..")):
             raise RuntimeError(f"Invalid GitHub repository: {github_repo!r}")
-        api_url = (
-            f"https://api.github.com/repos/{repo}/releases/tags/{github_tag}"
-            if github_tag
-            else f"https://api.github.com/repos/{repo}/releases/latest"
-        )
-        try:
-            rel = json.loads(_http_get(api_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+        if github_tag:
+            api_url = f"https://api.github.com/repos/{repo}/releases/tags/{github_tag}"
+            try:
+                rel = json.loads(_http_get(api_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    raise RuntimeError(f"GitHub Release tag '{github_tag}' not found in '{repo}'.") from exc
+                raise
+        elif channel == "dev":
+            api_url = f"https://api.github.com/repos/{repo}/releases?per_page=20"
+            rel_list = json.loads(_http_get(api_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
+            rel = select_github_release_for_channel(rel_list if isinstance(rel_list, list) else [], "dev")
+            if rel is None:
                 raise RuntimeError(
-                    f"No published OTA Release found in GitHub repo '{repo}' yet "
-                    f"(publish one with `publish_release.py github --repo {repo} --tag vYYYY.MM.DD`)."
-                ) from exc
-            raise
+                    f"No published OTA Release or Dev Preview found in GitHub repo '{repo}' yet "
+                    f"(publish one with `publish_release.py github --repo {repo} --channel dev`)."
+                )
+        else:
+            api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+            try:
+                rel = json.loads(_http_get(api_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    raise RuntimeError(
+                        f"No published Stable OTA Release found in GitHub repo '{repo}' yet "
+                        f"(try `--channel dev` for main/dev preview builds, or publish a formal release)."
+                    ) from exc
+                raise
         assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", []) if "name" in a}
         if "update-manifest.json" not in assets:
             raise RuntimeError(f"GitHub Release {rel.get('tag_name', '?')} in {repo} has no update-manifest.json")
@@ -337,7 +429,8 @@ def fetch_online_manifest_only(
                 raise RuntimeError(f"Release {rel.get('tag_name')} missing asset {name!r}")
             urls[name] = validate_ota_url(assets[name], require_github=True, allow_insecure_http=False)
         notes = str(rel.get("body") or "").strip()
-        return manifest, urls, f"GitHub ({repo} @ {rel.get('tag_name', '?')})", notes
+        eff_chan = manifest.get("channel") or ("dev" if rel.get("prerelease") else channel)
+        return manifest, urls, f"GitHub ({repo} @ {rel.get('tag_name', '?')} [{eff_chan}])", notes
     raise RuntimeError("specify --github-repo or --lan-url")
 
 
@@ -355,6 +448,7 @@ def fetch_ota_bundle_to_dir(
     kc_profile: str,
     config_path: Path,
     version_tag: Optional[str],
+    channel: str = "stable",
 ) -> Tuple[dict, str]:
     """Assemble and verify an OTA release directory into `dest_dir`; returns `(manifest, source_label)`."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -368,6 +462,7 @@ def fetch_ota_bundle_to_dir(
             profile=kc_profile,
             version_tag=version_tag or PUB_MOD.time.strftime("v%Y.%m.%d-%H%M", PUB_MOD.time.gmtime()),
             include_local_sidecars=False,
+            channel=channel,
         )
         src_label = f"local-build ({efi_dir})"
     elif from_ota_dir is not None:
@@ -384,6 +479,7 @@ def fetch_ota_bundle_to_dir(
             github_tag=github_tag,
             lan_url=lan_url,
             allow_insecure_http=allow_insecure_http,
+            channel=channel,
         )
         (dest_dir / "update-manifest.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -584,7 +680,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     p_cfg = sub.add_parser("config", help="View or save default online OTA source (~/.config/x1e-ota/config.json)")
-    p_cfg.add_argument("--github-repo", default=None, help="Set default GitHub owner/repo")
+    p_cfg.add_argument("--github-repo", default=None, help=f"Set default GitHub owner/repo (default: {DEFAULT_GITHUB_REPO})")
+    p_cfg.add_argument(
+        "--channel",
+        default=None,
+        choices=OTA_CHANNELS,
+        help="Set default release channel: 'stable' (formal release) or 'dev' (main/dev branch preview)",
+    )
     p_cfg.add_argument("--lan-url", default=None, help="Set optional default server URL (pass '' to clear)")
     p_cfg.add_argument("--allow-insecure-http", action="store_true", help="Allow plaintext http:// for saved --lan-url")
 
@@ -593,8 +695,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_chk = sub.add_parser("check", help="Check online for updates and compare against running macOS kernel UUID")
     add_target_opts(p_chk)
-    p_chk.add_argument("--github-repo", default=user_cfg.get("github_repo", "sqlsec/Snapdragon-Hackintosh"))
-    p_chk.add_argument("--tag", default=None, help="Optional specific GitHub Release tag (defaults to latest)")
+    p_chk.add_argument("--github-repo", default=user_cfg.get("github_repo", DEFAULT_GITHUB_REPO))
+    p_chk.add_argument(
+        "--channel",
+        default=user_cfg.get("channel", "stable"),
+        choices=OTA_CHANNELS,
+        help="OTA channel: 'stable' (official releases) or 'dev' (main/dev branch pre-release preview)",
+    )
+    p_chk.add_argument("--tag", default=None, help="Optional specific GitHub Release tag (overrides --channel)")
     p_chk.add_argument("--lan-url", default=user_cfg.get("lan_url") or None, help="Optional custom/LAN update server URL")
     p_chk.add_argument(
         "--allow-insecure-http",
@@ -608,8 +716,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         add_target_opts(sp)
         sp.add_argument("--from-local-build", action="store_true", help="Pack local --efi-dir / --kc-dir build")
         sp.add_argument("--from-ota-dir", type=Path, default=None, help="Use pre-packed OTA release directory")
-        sp.add_argument("--github-repo", default=None, help="Pull latest (or --tag) OTA release from GitHub owner/repo")
-        sp.add_argument("--tag", default=None, help="Specific GitHub Release tag (defaults to latest)")
+        sp.add_argument("--github-repo", default=None, help="Pull OTA release from GitHub owner/repo")
+        sp.add_argument(
+            "--channel",
+            default=user_cfg.get("channel", "stable"),
+            choices=OTA_CHANNELS,
+            help="OTA channel: 'stable' (official releases) or 'dev' (main/dev branch pre-release preview)",
+        )
+        sp.add_argument("--tag", default=None, help="Specific GitHub Release tag (overrides --channel)")
         sp.add_argument("--lan-url", default=None, help="Pull OTA release from custom/LAN server")
         sp.add_argument(
             "--allow-insecure-http",
@@ -654,7 +768,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.cmd == "config":
             changed = False
             if args.github_repo is not None:
-                user_cfg["github_repo"] = args.github_repo.strip()
+                user_cfg["github_repo"] = args.github_repo.strip() or DEFAULT_GITHUB_REPO
+                changed = True
+            if args.channel is not None:
+                user_cfg["channel"] = args.channel
                 changed = True
             if args.lan_url is not None:
                 clean_lan = args.lan_url.strip()
@@ -690,17 +807,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 github_tag=args.tag,
                 lan_url=args.lan_url,
                 allow_insecure_http=args.allow_insecure_http,
+                channel=args.channel,
             )
             files_map = manifest.get("files", {})
             total_mib = sum(int(m.get("size", 0)) for m in files_map.values()) / (1024 * 1024)
             run_uuid = st.get("running_kernel_uuid")
             rem_uuid = manifest.get("kernel_uuid")
-            up_to_date = bool(run_uuid and rem_uuid and run_uuid == rem_uuid)
+            eff_channel = manifest.get("channel") or args.channel
+            eff_branch = manifest.get("branch")
+            up_to_date = is_target_up_to_date(st, manifest, requested_channel=args.channel)
 
             print(f"=== X1E macOS Online Update Check ({src_label}) ===")
             print(f"  Current host   : {st.get('hostname')} ({st.get('kernel_version')})")
             if run_uuid:
                 print(f"  Running kernel : {run_uuid}")
+            chan_desc = (
+                f"dev (experimental preview from '{eff_branch or 'main/dev'}' branch - may contain bugs)"
+                if eff_channel == "dev"
+                else "stable (official release)"
+            )
+            print(f"  Update channel : {chan_desc}")
             print(f"  iSC staging    : {st.get('isc_mount')} ({'mounted' if st.get('isc_mounted') else 'NOT mounted'}, free: {st.get('isc_free_mib')} MiB)")
             if st.get("auto_cleaned_applied_chunks"):
                 print(f"  Auto-cleanup   : Reclaimed applied OTA chunks & wrote Mode=0 disarm tombstone on {st.get('isc_mount')}")
@@ -774,7 +900,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not args.from_local_build and args.from_ota_dir is None and not gh_repo and not lan_url:
                 lan_url = user_cfg.get("lan_url") or None
                 if not lan_url:
-                    gh_repo = user_cfg.get("github_repo", "sqlsec/Snapdragon-Hackintosh")
+                    gh_repo = user_cfg.get("github_repo", DEFAULT_GITHUB_REPO)
 
             st = query_target_status(
                 target=args.target,
@@ -792,8 +918,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     github_tag=args.tag,
                     lan_url=lan_url,
                     allow_insecure_http=args.allow_insecure_http,
+                    channel=args.channel,
                 )
-                if rem_manifest.get("kernel_uuid") and rem_manifest.get("kernel_uuid") == st.get("running_kernel_uuid"):
+                if is_target_up_to_date(st, rem_manifest, requested_channel=args.channel):
                     print(
                         f"Running kernel ({st['running_kernel_uuid']}) already matches {src_lbl} "
                         f"{rem_manifest.get('version')} (pass --force to re-stage anyway)."
@@ -815,6 +942,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     kc_profile=args.kc_profile,
                     config_path=args.config,
                     version_tag=args.version,
+                    channel=args.channel,
                 )
                 ota_tar = ISC_MOD.pack_ota_release_dir_to_tar(bundle_dir)
                 tar_sha = hashlib.sha256(ota_tar).hexdigest()
@@ -843,8 +971,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     meta_extra={
                         "version": manifest.get("version"),
                         "commit": manifest.get("commit"),
+                        "channel": manifest.get("channel") or args.channel,
+                        "branch": manifest.get("branch"),
                         "profile": manifest.get("profile"),
                         "kernel_uuid": manifest.get("kernel_uuid"),
+                        "kc_sha256": manifest.get("files", {}).get("kc-x1e.macho", {}).get("sha256"),
                         "source": src_label,
                     },
                 )

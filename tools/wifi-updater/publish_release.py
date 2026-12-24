@@ -16,14 +16,15 @@ Privacy & licensing safety by default:
   your local `.adt` and `.trustcache` when pushing directly from your own Mac/PC over Wi-Fi.
 
 Usage:
-  # 1. Pack `build/efi/` into `build/ota-release/`
-  python3 tools/wifi-updater/publish_release.py pack [--kc-profile legacy|26C60]
+  # 1. Pack `build/efi/` into `build/ota-release/` (stable or dev channel)
+  python3 tools/wifi-updater/publish_release.py pack [--channel stable|dev] [--kc-profile legacy|26C60]
 
   # 2. Serve instantly on LAN for Yoga's boot-menu Wi-Fi Updater or remote_ota.py
   python3 tools/wifi-updater/publish_release.py serve [--port 8765] [--include-local-sidecars]
 
-  # 3. Publish to your own GitHub Fork Release
-  python3 tools/wifi-updater/publish_release.py github --repo <owner>/Snapdragon-Hackintosh --tag v2026.12.23
+  # 3. Publish Stable Release or Rolling Dev Preview (`main`/`dev` branch) to GitHub Releases
+  python3 tools/wifi-updater/publish_release.py github --tag v2026.12.24
+  python3 tools/wifi-updater/publish_release.py github --channel dev [--tag dev-latest] [--branch dev]
 """
 from __future__ import annotations
 
@@ -52,6 +53,9 @@ ISC_MOD = importlib.util.module_from_spec(ISC_SPEC)
 sys.modules[ISC_SPEC.name] = ISC_MOD
 ISC_SPEC.loader.exec_module(ISC_MOD)
 
+DEFAULT_GITHUB_REPO = "sqlsec/Snapdragon-Hackintosh"
+OTA_CHANNELS = ("stable", "dev")
+
 
 def detect_lan_ip() -> str:
     try:
@@ -75,7 +79,11 @@ def pack_ota_bundle(
     include_local_sidecars: bool,
     updater_dir: Optional[Path] = None,
     requires_trustcache_sha256: Optional[str] = None,
+    channel: str = "stable",
+    branch: Optional[str] = None,
 ) -> Path:
+    if channel not in OTA_CHANNELS:
+        raise UPDATE_MOD.UpdateError(f"unsupported OTA channel {channel!r} (expected one of {OTA_CHANNELS})")
     out_dir.mkdir(parents=True, exist_ok=True)
     loader = efi_dir / "UniXNU.efi"
     driver = efi_dir / "DarwinBoot.efi"
@@ -144,19 +152,29 @@ def pack_ota_bundle(
         sha_lines.append(f"{digest}  {asset_name}")
 
     git_rev = "unknown"
+    git_branch = (branch or "").strip()
     try:
         git_rev = (
             subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"], text=True)
             .strip()
         )
+        if not git_branch:
+            git_branch = (
+                subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--abbrev-ref", "HEAD"], text=True)
+                .strip()
+            )
     except Exception:
         pass
+    if not git_branch:
+        git_branch = "dev" if channel == "dev" else "main"
 
     kernel_uuid = ISC_MOD.extract_kc_kernel_uuid(kc.read_bytes())
     manifest = {
         "schema": 1,
         "project": "Snapdragon-Hackintosh",
         "board": "LENOVO-83ED",
+        "channel": channel,
+        "branch": git_branch,
         "version": version_tag,
         "commit": git_rev,
         "profile": profile,
@@ -195,6 +213,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         sp.add_argument("--out-dir", type=Path, default=ROOT / "build" / "ota-release")
         sp.add_argument("--version", default=time.strftime("v%Y.%m.%d-%H%M", time.gmtime()))
+        sp.add_argument(
+            "--channel",
+            default="stable",
+            choices=OTA_CHANNELS,
+            help="Release channel: 'stable' (official release) or 'dev' (main/dev branch preview, may contain bugs)",
+        )
+        sp.add_argument("--branch", default=None, help="Source git branch recorded in manifest (e.g. main or dev)")
 
     p_pack = sub.add_parser("pack", help="Validate and package OTA release directory")
     add_common(p_pack)
@@ -208,9 +233,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_gh = sub.add_parser("github", help="Pack (privacy-safe) and publish to GitHub Releases via gh")
     add_common(p_gh)
-    p_gh.add_argument("--repo", required=True, help="Target GitHub owner/repo (e.g. owner/Snapdragon-Hackintosh)")
-    p_gh.add_argument("--tag", required=True, help="Release tag name (e.g. v2026.12.23)")
-    p_gh.add_argument("--notes", default="X1E OTA boot/kernel incremental update bundle")
+    p_gh.add_argument(
+        "--repo",
+        default=DEFAULT_GITHUB_REPO,
+        help=f"Target GitHub owner/repo (default: {DEFAULT_GITHUB_REPO})",
+    )
+    p_gh.add_argument(
+        "--tag",
+        default=None,
+        help="Release tag name (required for --channel stable; defaults to 'dev-latest' for --channel dev)",
+    )
+    p_gh.add_argument("--notes", default=None)
 
     args = p.parse_args(argv)
     try:
@@ -226,6 +259,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 include_local_sidecars=args.include_local_sidecars,
                 updater_dir=args.updater_dir,
                 requires_trustcache_sha256=args.require_trustcache_sha256,
+                channel=args.channel,
+                branch=args.branch,
             )
             return 0
 
@@ -241,6 +276,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     include_local_sidecars=args.include_local_sidecars,
                     updater_dir=args.updater_dir,
                     requires_trustcache_sha256=args.require_trustcache_sha256,
+                    channel=args.channel,
+                    branch=args.branch,
                 )
             ip = detect_lan_ip()
             print("\nLAN OTA Server ready! Set LAN URL to:")
@@ -251,34 +288,81 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.cmd == "github":
-            pack_ota_bundle(
+            tag = (args.tag or ("dev-latest" if args.channel == "dev" else "")).strip()
+            if not tag:
+                raise UPDATE_MOD.UpdateError("--tag is required when publishing --channel stable")
+            version_label = args.version if (args.channel == "dev" and tag == "dev-latest") else tag
+            manifest_p = pack_ota_bundle(
                 args.out_dir,
                 efi_dir=args.efi_dir,
                 kc_dir=kc_dir,
                 config_path=args.config,
                 profile=args.kc_profile,
-                version_tag=args.tag,
+                version_tag=version_label,
                 include_local_sidecars=False,
                 updater_dir=args.updater_dir,
                 requires_trustcache_sha256=args.require_trustcache_sha256,
+                channel=args.channel,
+                branch=args.branch,
             )
+            manifest_doc = json.loads(manifest_p.read_text(encoding="utf-8"))
             assets = sorted(str(p) for p in args.out_dir.iterdir() if p.is_file())
-            subprocess.run(
-                [
+            is_dev = args.channel == "dev"
+            title = (
+                f"X1E OTA Dev Preview ({manifest_doc.get('branch')} @ {manifest_doc.get('commit')})"
+                if is_dev
+                else f"X1E OTA {tag}"
+            )
+            notes = args.notes or (
+                f"Experimental X1E OTA dev preview from `{manifest_doc.get('branch')}` "
+                f"(`{manifest_doc.get('commit')}`). Early preview build; may contain bugs."
+                if is_dev
+                else "X1E OTA boot/kernel incremental update bundle"
+            )
+            exists = (
+                subprocess.run(
+                    ["gh", "release", "view", tag, "--repo", args.repo],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                ).returncode
+                == 0
+            )
+            if exists and is_dev:
+                subprocess.run(["gh", "release", "upload", tag, *assets, "--clobber", "--repo", args.repo], check=True)
+                subprocess.run(
+                    [
+                        "gh",
+                        "release",
+                        "edit",
+                        tag,
+                        "--repo",
+                        args.repo,
+                        "--prerelease",
+                        "--title",
+                        title,
+                        "--notes",
+                        notes,
+                    ],
+                    check=True,
+                )
+            else:
+                create_cmd = [
                     "gh",
                     "release",
                     "create",
-                    args.tag,
+                    tag,
                     *assets,
                     "--repo",
                     args.repo,
                     "--title",
-                    f"X1E OTA {args.tag}",
+                    title,
                     "--notes",
-                    args.notes,
-                ],
-                check=True,
-            )
+                    notes,
+                ]
+                if is_dev:
+                    create_cmd.append("--prerelease")
+                subprocess.run(create_cmd, check=True)
             return 0
     except UPDATE_MOD.UpdateError as err:
         print(f"ERROR: {err}", file=sys.stderr)

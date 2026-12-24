@@ -70,9 +70,11 @@ ALLOWED_GITHUB_HOSTS = frozenset(
         "codeload.github.com",
     }
 )
+OTA_CHANNELS = ("stable", "dev")
 DEFAULT_SOURCES = {
     "active": "github",
     "github_repo": "sqlsec/Snapdragon-Hackintosh",
+    "channel": "stable",
     "lan_url": "",
     "allow_insecure_http": False,
 }
@@ -544,8 +546,38 @@ def _http_get_bytes(
         return resp.read()
 
 
+def select_github_release_for_channel(releases: Sequence[dict], channel: str) -> Optional[dict]:
+    """Pick the newest non-draft OTA release matching `channel` ('stable' or 'dev')."""
+    candidates: List[Tuple[str, int, dict]] = []
+    for rel in releases:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        is_pre = bool(rel.get("prerelease"))
+        tag_lower = str(rel.get("tag_name") or "").lower()
+        if channel == "stable" and is_pre:
+            continue
+        manifest_asset = next(
+            (a for a in rel.get("assets", []) if isinstance(a, dict) and a.get("name") == "update-manifest.json"),
+            None,
+        )
+        if manifest_asset is None:
+            continue
+        best_ts = max(
+            str(manifest_asset.get("updated_at") or ""),
+            str(manifest_asset.get("created_at") or ""),
+            str(rel.get("published_at") or ""),
+            str(rel.get("created_at") or ""),
+        )
+        dev_bonus = 1 if (is_pre or tag_lower.startswith(("dev", "main", "nightly"))) else 0
+        candidates.append((best_ts, dev_bonus, rel))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
 def resolve_remote_manifest(sources_cfg: dict) -> Tuple[dict, Dict[str, str], str]:
-    """Fetch `update-manifest.json` from active source (`github` or `lan`).
+    """Fetch `update-manifest.json` from active source (`github` stable/dev or `lan`).
 
     Returns `(manifest_dict, {asset_name: download_url}, human_source_label)`.
     """
@@ -571,13 +603,23 @@ def resolve_remote_manifest(sources_cfg: dict) -> Tuple[dict, Dict[str, str], st
     repo = sources_cfg.get("github_repo", "").strip()
     if not repo or "/" not in repo or any(c in repo for c in ("?", "#", "\\", "..")):
         raise RuntimeError(f"Invalid GitHub repo: {repo!r}")
-    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
-    try:
-        rel = json.loads(_http_get_bytes(api_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            raise RuntimeError(f"No published GitHub Release found in '{repo}' yet (HTTP 404)") from exc
-        raise
+    channel = sources_cfg.get("channel", "stable")
+    if channel not in OTA_CHANNELS:
+        channel = "stable"
+    if channel == "dev":
+        api_url = f"https://api.github.com/repos/{repo}/releases?per_page=20"
+        rel_list = json.loads(_http_get_bytes(api_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
+        rel = select_github_release_for_channel(rel_list if isinstance(rel_list, list) else [], "dev")
+        if rel is None:
+            raise RuntimeError(f"No published Release or Dev Preview found in '{repo}' yet")
+    else:
+        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+        try:
+            rel = json.loads(_http_get_bytes(api_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise RuntimeError(f"No published Stable GitHub Release found in '{repo}' yet (HTTP 404)") from exc
+            raise
     assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", []) if "name" in a}
     if "update-manifest.json" not in assets:
         raise RuntimeError(
@@ -594,7 +636,8 @@ def resolve_remote_manifest(sources_cfg: dict) -> Tuple[dict, Dict[str, str], st
         if name not in assets:
             raise RuntimeError(f"Release {rel.get('tag_name')} missing asset {name!r}")
         urls[name] = validate_download_url(assets[name], require_github=True, allow_insecure_http=False)
-    return manifest, urls, f"GitHub ({repo} @ {rel.get('tag_name', manifest.get('version', '?'))})"
+    eff_chan = manifest.get("channel") or ("dev" if rel.get("prerelease") else channel)
+    return manifest, urls, f"GitHub ({repo} @ {rel.get('tag_name', manifest.get('version', '?'))} [{eff_chan}])"
 
 
 def compute_ota_delta(esp: EspMountManager, manifest: dict) -> List[dict]:
@@ -984,7 +1027,7 @@ MENU_ITEMS = [
     ("2", "Check & Apply Online OTA Update    (GitHub Releases / LAN Server)"),
     ("3", "Rollback to Previous Kernel        (Restore Payloads.prev / .prev.efi)"),
     ("4", "Export Last macOS Kernel Log       (Decode iSC X1ELOG01 Ring to ESP)"),
-    ("5", "Configure Online Update Source     (GitHub Repo / LAN Server URL)"),
+    ("5", "Configure Update Source & Channel  (Stable Release / Dev Branch / LAN)"),
     ("6", "Reboot into macOS 27               (Arm One-Shot BootNext & Reboot)"),
     ("Q", "Power Off"),
 ]
@@ -1005,8 +1048,10 @@ def format_dashboard_text(esp: EspMountManager, net: dict, batt: Tuple[Optional[
     else:
         net_str = f"Offline ({net.get('state', 'DISCONNECTED')})"
     src = esp.sources_config()
+    chan = src.get("channel", "stable")
+    chan_lbl = "dev - main/dev preview, may have bugs" if chan == "dev" else "stable"
     src_str = (
-        f"GitHub Release ({src.get('github_repo')})"
+        f"GitHub ({src.get('github_repo')} [{chan_lbl}])"
         if src.get("active") != "lan"
         else f"LAN ({src.get('lan_url') or 'unconfigured'})"
     )
@@ -1392,17 +1437,19 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
             except Exception as exc:
                 _show_modal(stdscr, "Export XNU Log Failed", [str(exc)])
 
-        # [5] Configure Update Source (GitHub / LAN)
+        # [5] Configure Update Source & Channel (GitHub Stable / GitHub Dev / LAN)
         elif action_idx == 4:
             cfg = esp.sources_config()
+            cur_mode = "3" if cfg.get("active") == "lan" else ("2" if cfg.get("channel") == "dev" else "1")
             choice = _prompt_input(
                 stdscr,
-                "Enter 1 for GitHub Releases (HTTPS), or 2 for Custom/LAN Server:",
-                initial="1" if cfg.get("active") != "lan" else "2",
+                "1 = GitHub Stable (Release), 2 = GitHub Dev (main/dev branch), 3 = Custom/LAN URL:",
+                initial=cur_mode,
             )
             if not choice:
                 continue
-            if choice.strip() == "2":
+            c_trim = choice.strip()
+            if c_trim == "3":
                 url = _prompt_input(
                     stdscr,
                     "Enter Server Base URL (https://... recommended, or http://host:8765):",
@@ -1431,7 +1478,23 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
                     cfg["lan_url"] = clean_url
                     cfg["allow_insecure_http"] = allow_http
                     esp.save_sources_config(cfg)
-            else:
+            elif c_trim in ("1", "2"):
+                want_chan = "dev" if c_trim == "2" else "stable"
+                if want_chan == "dev":
+                    if not _show_modal(
+                        stdscr,
+                        "Enable Dev Preview Channel (main / dev branch)?",
+                        [
+                            "Dev channel pulls pre-release builds merged into main or dev branch",
+                            "before an official Stable Release is tagged.",
+                            "",
+                            "NOTE: Dev builds let you preview new fixes early, but may contain bugs.",
+                            "You can roll back anytime via [3] Rollback or UniXNU entry 'macos-prev'.",
+                        ],
+                        confirm=True,
+                        default_yes=True,
+                    ):
+                        continue
                 repo = _prompt_input(
                     stdscr,
                     "Enter GitHub repository (owner/repo):",
@@ -1439,6 +1502,7 @@ def run_curses_ui(stdscr, esp: EspMountManager) -> str:
                 )
                 if repo:
                     cfg["active"] = "github"
+                    cfg["channel"] = want_chan
                     cfg["github_repo"] = repo.strip()
                     esp.save_sources_config(cfg)
 

@@ -544,9 +544,75 @@ def test_x1elog01_wraparound_and_dual_esp_efivar_bootnext():
         assert struct.unpack("<IH", bn_raw) == (0x07, 0x0004)
 
 
+def test_ota_release_channels_and_dev_kext_only_detection():
+    """Verify default upstream repo, `stable` vs `dev` GitHub channel selection, and same-UUID kext update check."""
+    assert PUB.DEFAULT_GITHUB_REPO == "sqlsec/Snapdragon-Hackintosh"
+    assert REM.DEFAULT_GITHUB_REPO == "sqlsec/Snapdragon-Hackintosh"
+    assert UI.DEFAULT_SOURCES["github_repo"] == "sqlsec/Snapdragon-Hackintosh"
+    assert UI.DEFAULT_SOURCES["channel"] == "stable"
+
+    releases = [
+        {
+            "tag_name": "v2026.12.20",
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-12-20T10:00:00Z",
+            "assets": [{"name": "update-manifest.json", "updated_at": "2026-12-20T10:00:00Z"}],
+        },
+        {
+            "tag_name": "dev-latest",
+            "draft": False,
+            "prerelease": True,
+            "published_at": "2026-12-18T00:00:00Z",
+            # Simulates rolling `dev-latest` re-uploaded via `gh release upload --clobber` on Dec 24
+            "assets": [{"name": "update-manifest.json", "updated_at": "2026-12-24T00:30:00Z"}],
+        },
+        {
+            "tag_name": "dev-draft",
+            "draft": True,
+            "prerelease": True,
+            "published_at": "2026-12-25T00:00:00Z",
+            "assets": [{"name": "update-manifest.json", "updated_at": "2026-12-25T00:00:00Z"}],
+        },
+    ]
+    got_stable = REM.select_github_release_for_channel(releases, "stable")
+    assert got_stable is not None and got_stable["tag_name"] == "v2026.12.20"
+    got_dev = REM.select_github_release_for_channel(releases, "dev")
+    assert got_dev is not None and got_dev["tag_name"] == "dev-latest"
+    assert UI.select_github_release_for_channel(releases, "dev")["tag_name"] == "dev-latest"
+
+    # Same com.apple.kernel LC_UUID (`KC_ONLY=1` kext fix on `main`/`dev`) must be flagged as an update on `dev`,
+    # and once applied (`applied_and_cleaned=True` with matching `kc_sha256`), reported as up-to-date.
+    same_uuid = "E0C2DE68-4B18-3A61-8EE7-CECD1CE8809B"
+    dev_manifest = {
+        "channel": "dev",
+        "branch": "dev",
+        "version": "v2026.12.24-dev",
+        "commit": "9670e71",
+        "kernel_uuid": same_uuid,
+        "files": {"kc-x1e.macho": {"sha256": "bbb222", "size": 100}},
+    }
+    st_before = {"running_kernel_uuid": same_uuid, "staged_meta": None}
+    assert REM.is_target_up_to_date(st_before, dev_manifest, requested_channel="dev") is False
+
+    st_after = {
+        "running_kernel_uuid": same_uuid,
+        "staged_meta": {"applied_and_cleaned": True, "kernel_uuid": same_uuid, "kc_sha256": "bbb222"},
+    }
+    assert REM.is_target_up_to_date(st_after, dev_manifest, requested_channel="dev") is True
+
+    dev_manifest_next = {
+        **dev_manifest,
+        "commit": "ccc333",
+        "files": {"kc-x1e.macho": {"sha256": "ccc333", "size": 100}},
+    }
+    assert REM.is_target_up_to_date(st_after, dev_manifest_next, requested_channel="dev") is False
+
+
 if __name__ == "__main__":
     test_url_allowlist_and_static_hygiene()
     test_wifi_recovery_online_pull_persistent_backup_and_rollback()
     test_macos_online_closed_loop_isc_crc32_tombstone_and_dual_slots()
     test_x1elog01_wraparound_and_dual_esp_efivar_bootnext()
+    test_ota_release_channels_and_dev_kext_only_detection()
     print("test_wifi_updater: PASS")

@@ -1073,6 +1073,7 @@ def build_updater_bundle(
     dtb_override: Optional[Path],
     github_repo: str,
     lan_url: str,
+    channel: str = "stable",
     unixnu_efi: Optional[Path] = None,
     darwinboot_efi: Optional[Path] = None,
 ) -> Dict[str, object]:
@@ -1262,6 +1263,7 @@ def build_updater_bundle(
     sources_cfg = {
         "active": "github",
         "github_repo": github_repo,
+        "channel": channel,
         "lan_url": lan_url,
         "allow_insecure_http": False,
     }
@@ -1326,6 +1328,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--dtb", type=Path, default=None, help="Optional override x1e80100-lenovo-yoga-slim7x.dtb")
     ap.add_argument("--github-repo", default="sqlsec/Snapdragon-Hackintosh")
+    ap.add_argument("--channel", default="stable", choices=("stable", "dev"), help="Default online OTA channel")
     ap.add_argument("--lan-url", default="", help="Optional default HTTPS/LAN update URL")
     ap.add_argument("--unixnu-efi", type=Path, default=None, help="Optional mailbox-enabled UniXNU.efi to bundle")
     ap.add_argument("--darwinboot-efi", type=Path, default=None, help="Optional DarwinBoot.efi to bundle")
@@ -1342,6 +1345,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dtb_override=args.dtb,
         github_repo=args.github_repo,
         lan_url=args.lan_url,
+        channel=args.channel,
         unixnu_efi=args.unixnu_efi,
         darwinboot_efi=args.darwinboot_efi,
     )
