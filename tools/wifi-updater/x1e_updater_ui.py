@@ -274,35 +274,59 @@ def arm_efivar_bootnext_unixnu(
 # Hardware & ESP helpers inside RAM Linux
 # ---------------------------------------------------------------------------
 
-def read_battery_status() -> Tuple[Optional[int], bool]:
-    """Return `(percent, ac_online)` from `/sys/class/power_supply`."""
-    ps_root = Path("/sys/class/power_supply")
+def _read_sysfs_text_safe(path: Path) -> Optional[str]:
+    """Read a Linux sysfs attribute without `TextIOWrapper`.
+
+    On Qualcomm X1E (`qcom_battmgr` / `ucsi_glink`) in minimal RAM initramfs without ADSP firmware,
+    `power_supply` sysfs attributes return `-EAGAIN` (`errno 11`) while `battmgr->service_up` is false.
+    In CPython 3.12, `Path.read_text()` (`FileIO` + `TextIOWrapper` with `telling=True`) turns `EAGAIN`
+    from `FileIO.read()` into `None` and raises `TypeError: can't concat NoneType to bytes`. Raw
+    `os.open` + `os.read` raises `BlockingIOError` (`OSError`) cleanly and never invokes `TextIOWrapper`.
+    """
+    fd: Optional[int] = None
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        raw = os.read(fd, 128)
+        if not raw:
+            return None
+        return raw.decode("utf-8", errors="replace").strip()
+    except Exception:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def read_battery_status(ps_root: Path = Path("/sys/class/power_supply")) -> Tuple[Optional[int], bool]:
+    """Return `(percent, ac_online)` from `/sys/class/power_supply` (safe when `qcom_battmgr` returns `-EAGAIN`)."""
     if not ps_root.is_dir():
         return None, True
     pct: Optional[int] = None
     ac_on = False
-    for dev in sorted(ps_root.iterdir()):
-        try:
-            kind = (dev / "type").read_text().strip().lower()
-        except OSError:
+    try:
+        devs = sorted(ps_root.iterdir())
+    except OSError:
+        return None, True
+    for dev in devs:
+        kind = (_read_sysfs_text_safe(dev / "type") or "").lower()
+        if not kind:
             continue
         if kind == "battery" and pct is None:
-            try:
-                pct = int((dev / "capacity").read_text().strip())
-            except (OSError, ValueError):
-                pass
-            try:
-                st = (dev / "status").read_text().strip().lower()
-                if st in ("charging", "full", "not charging"):
-                    ac_on = True
-            except OSError:
-                pass
+            cap_txt = _read_sysfs_text_safe(dev / "capacity")
+            if cap_txt is not None:
+                try:
+                    pct = int(cap_txt)
+                except ValueError:
+                    pass
+            st = (_read_sysfs_text_safe(dev / "status") or "").lower()
+            if st in ("charging", "full", "not charging"):
+                ac_on = True
         elif kind in ("mains", "usb"):
-            try:
-                if (dev / "online").read_text().strip() == "1":
-                    ac_on = True
-            except OSError:
-                pass
+            if _read_sysfs_text_safe(dev / "online") == "1":
+                ac_on = True
     return pct, ac_on
 
 

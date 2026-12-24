@@ -609,10 +609,42 @@ def test_ota_release_channels_and_dev_kext_only_detection():
     assert REM.is_target_up_to_date(st_after, dev_manifest_next, requested_channel="dev") is False
 
 
+def test_qcom_battmgr_eagain_sysfs_safety():
+    """Verify `read_battery_status` survives Qualcomm `qcom_battmgr` `-EAGAIN` (`BlockingIOError`) without `TypeError`."""
+    import errno
+    import os as _os
+
+    with tempfile.TemporaryDirectory() as td:
+        ps = Path(td) / "power_supply"
+        bat = ps / "qcom-battmgr-bat"
+        ac = ps / "qcom-battmgr-ac"
+        bat.mkdir(parents=True)
+        ac.mkdir(parents=True)
+        (bat / "type").write_text("Battery\n", encoding="utf-8")
+        (bat / "capacity").write_text("80\n", encoding="utf-8")
+        (bat / "status").write_text("Charging\n", encoding="utf-8")
+        (ac / "type").write_text("Mains\n", encoding="utf-8")
+        (ac / "online").write_text("1\n", encoding="utf-8")
+
+        assert UI.read_battery_status(ps) == (80, True)
+
+        orig_read = _os.read
+
+        def _eagain_read(fd: int, n: int) -> bytes:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+
+        _os.read = _eagain_read
+        try:
+            assert UI.read_battery_status(ps) == (None, False)
+        finally:
+            _os.read = orig_read
+
+
 if __name__ == "__main__":
     test_url_allowlist_and_static_hygiene()
     test_wifi_recovery_online_pull_persistent_backup_and_rollback()
     test_macos_online_closed_loop_isc_crc32_tombstone_and_dual_slots()
     test_x1elog01_wraparound_and_dual_esp_efivar_bootnext()
     test_ota_release_channels_and_dev_kext_only_detection()
+    test_qcom_battmgr_eagain_sysfs_safety()
     print("test_wifi_updater: PASS")
