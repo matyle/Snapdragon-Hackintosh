@@ -84,6 +84,16 @@ python3 tools/wifi-updater/remote_ota.py recovery --execute --reboot
 python3 tools/wifi-updater/remote_ota.py rollback --execute --reboot
 ```
 
+### Native macOS Menu Bar & Window GUI (`X1EUpdater.app`)
+
+Build and install the native SwiftUI menu bar & control-panel app (`/Applications/X1EUpdater.app` + `/usr/local/bin/x1e-ota`) directly on Yoga macOS:
+
+```bash
+bash tools/wifi-updater/macos-gui/install-macos-gui.sh
+```
+
+`X1EUpdater.app` provides one-click **Stable (`Release`) / Dev (`main` & `dev` branch preview)** channel switching against `sqlsec/Snapdragon-Hackintosh`, live `iSC` chunk staging progress, restart confirmation, post-update `iSC` space reclamation notification, and one-click `Wi-Fi Recovery` / `macos-prev` rollback.
+
 ## 4. Publish or Serve OTA Releases (`publish_release.py`)
 
 ```bash
