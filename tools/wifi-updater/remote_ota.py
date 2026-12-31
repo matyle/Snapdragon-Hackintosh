@@ -79,6 +79,96 @@ ALLOWED_GITHUB_HOSTS = frozenset(
     }
 )
 USER_CFG_PATH = Path.home() / ".config" / "x1e-ota" / "config.json"
+INSTALLED_SOURCE_PATH = Path.home() / ".config" / "x1e-ota" / "installed_source.json"
+
+
+def load_installed_source() -> dict:
+    if not INSTALLED_SOURCE_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(INSTALLED_SOURCE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_installed_source(data: dict) -> None:
+    INSTALLED_SOURCE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    INSTALLED_SOURCE_PATH.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _classify_changed_paths(paths: Sequence[str]) -> Dict[str, List[str]]:
+    buckets: Dict[str, List[str]] = {"metal": [], "userland": [], "kernel_efi": [], "other": []}
+    for p in paths:
+        if p.startswith("tools/stage4-native-metal/"):
+            buckets["metal"].append(p)
+        elif p.startswith(("tools/stage1-kc/", "tools/stage1-kernel/", "patches/xnu", "patches/efi/", "efi/")):
+            buckets["kernel_efi"].append(p)
+        elif p.startswith(("tools/macos/", "tools/stage4-", "tools/stage5-", "tools/cdsp-npu/")):
+            buckets["userland"].append(p)
+        else:
+            buckets["other"].append(p)
+    return buckets
+
+
+def fetch_github_source_updates(
+    github_repo: str,
+    branch: str = "main",
+    installed_commit: Optional[str] = None,
+) -> dict:
+    """Query GitHub commits API directly (no Releases required) to detect new upstream source commits."""
+    repo = github_repo.strip()
+    if not repo or "/" not in repo or any(c in repo for c in ("?", "#", "\\", "..")):
+        raise RuntimeError(f"Invalid GitHub repository: {github_repo!r}")
+    br = branch.strip() or "main"
+    commits_url = f"https://api.github.com/repos/{repo}/commits?sha={urllib.parse.quote(br)}&per_page=10"
+    raw_list = json.loads(_http_get(commits_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
+    if not isinstance(raw_list, list) or not raw_list:
+        raise RuntimeError(f"No commits returned for {repo}@{br}")
+    head = raw_list[0]
+    remote_sha = str(head.get("sha") or "")
+    remote_short = remote_sha[:12]
+    commit_obj = head.get("commit") or {}
+    remote_date = str((commit_obj.get("committer") or {}).get("date") or "")
+    remote_subject = str(commit_obj.get("message") or "").splitlines()[0]
+
+    inst = (installed_commit or "").strip()
+    up_to_date = bool(inst and remote_sha.startswith(inst))
+    new_commits: List[dict] = []
+    changed_files: List[str] = []
+
+    if inst and not up_to_date:
+        cmp_url = f"https://api.github.com/repos/{repo}/compare/{urllib.parse.quote(inst)}...{urllib.parse.quote(remote_sha)}"
+        try:
+            cmp_data = json.loads(_http_get(cmp_url, require_github=True, allow_insecure_http=False).decode("utf-8"))
+            for c in reversed(cmp_data.get("commits") or []):
+                msg = str((c.get("commit") or {}).get("message") or "").splitlines()[0]
+                new_commits.append({"sha": str(c.get("sha") or "")[:12], "subject": msg})
+            changed_files = [str(f.get("filename") or "") for f in (cmp_data.get("files") or []) if f.get("filename")]
+        except Exception:
+            pass
+
+    if not new_commits and not up_to_date:
+        for c in raw_list[:6]:
+            sha12 = str(c.get("sha") or "")[:12]
+            if inst and sha12.startswith(inst[:7]):
+                break
+            msg = str((c.get("commit") or {}).get("message") or "").splitlines()[0]
+            new_commits.append({"sha": sha12, "subject": msg})
+
+    scopes = _classify_changed_paths(changed_files)
+    return {
+        "repo": repo,
+        "branch": br,
+        "remote_sha": remote_sha,
+        "remote_short": remote_short,
+        "remote_date": remote_date,
+        "remote_subject": remote_subject,
+        "installed_commit": inst or None,
+        "up_to_date": up_to_date,
+        "new_commits": new_commits,
+        "scopes": {k: len(v) for k, v in scopes.items() if v},
+    }
 
 
 def load_user_config() -> dict:
@@ -317,8 +407,12 @@ if isc.is_dir():
                 and not meta.get("applied_and_cleaned")
             ):
                 if os.access(wdir, os.W_OK | os.X_OK):
-                    isc_mod.cleanup_isc_dir(isc, write_tombstone=True)
+                    req_hex = str(meta.get("request_id") or "")
+                    req_bytes = bytes.fromhex(req_hex) if len(req_hex) == 32 else None
+                    isc_mod.cleanup_isc_dir(isc, write_tombstone=False)
+                    isc_mod.stage_confirm_healthy_to_isc_dir(isc, request_id=req_bytes)
                     meta["applied_and_cleaned"] = True
+                    meta["health_confirmed_utc"] = __import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime())
                     isc_mod._fsync_write_atomic(
                         mp, (json.dumps(meta, indent=2, sort_keys=True) + "\\n").encode("utf-8")
                     )
@@ -497,6 +591,10 @@ def fetch_ota_bundle_to_dir(
     config_path: Path,
     version_tag: Optional[str],
     channel: str = "stable",
+    sign_key: Optional[Path] = None,
+    release_seq: Optional[int] = None,
+    include_gpuaddon: bool = False,
+    allow_gpuaddon_overwrite: bool = False,
 ) -> Tuple[dict, str]:
     """Assemble and verify an OTA release directory into `dest_dir`; returns `(manifest, source_label)`."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -510,7 +608,10 @@ def fetch_ota_bundle_to_dir(
             profile=kc_profile,
             version_tag=version_tag or PUB_MOD.time.strftime("v%Y.%m.%d-%H%M", PUB_MOD.time.gmtime()),
             include_local_sidecars=False,
+            include_gpuaddon=include_gpuaddon,
             channel=channel,
+            sign_key=sign_key,
+            release_seq=release_seq,
         )
         src_label = f"local-build ({efi_dir})"
     elif from_ota_dir is not None:
@@ -529,10 +630,29 @@ def fetch_ota_bundle_to_dir(
             allow_insecure_http=allow_insecure_http,
             channel=channel,
         )
-        (dest_dir / "update-manifest.json").write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        # Preserve exact raw manifest bytes when downloading from LAN/GitHub so Ed25519 signature verifies!
+        if lan_url:
+            base = lan_url.strip().rstrip("/")
+            raw_m = _http_get(
+                f"{base}/update-manifest.json",
+                require_github=False,
+                allow_insecure_http=allow_insecure_http,
+            )
+            (dest_dir / "update-manifest.json").write_bytes(raw_m)
+            try:
+                raw_sig = _http_get(
+                    f"{base}/update-manifest.json.sig",
+                    require_github=False,
+                    allow_insecure_http=allow_insecure_http,
+                )
+                (dest_dir / "update-manifest.json.sig").write_bytes(raw_sig)
+            except Exception:
+                pass
+        else:
+            (dest_dir / "update-manifest.json").write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
         files_meta = manifest.get("files", {})
         total_bundle_bytes = sum(int(m.get("size") or 0) for m in files_meta.values())
         completed_bytes = 0
@@ -570,9 +690,15 @@ def fetch_ota_bundle_to_dir(
     with tempfile.TemporaryDirectory(prefix="x1e-ota-preflight-") as check_td:
         chk = Path(check_td)
         manifest = ISC_MOD.extract_and_verify_ota_tar(tar_bytes, chk)
+        if "kc-x1e.macho.gpuaddon" in manifest.get("files", {}) and not allow_gpuaddon_overwrite:
+            raise RuntimeError(
+                "OTA bundle includes kc-x1e.macho.gpuaddon (which may overwrite device Wi-Fi/BT firmware); "
+                "re-run with --allow-gpuaddon-overwrite to explicitly confirm"
+            )
         UPDATE_MOD.verify_pe_arm64((chk / "UniXNU.efi").read_bytes(), "UniXNU.efi")
         UPDATE_MOD.verify_pe_arm64((chk / "DarwinBoot.efi").read_bytes(), "DarwinBoot.efi")
-        UPDATE_MOD.verify_kc_fileset((chk / "kc-x1e.macho").read_bytes(), "kc-x1e.macho")
+        if (chk / "kc-x1e.macho").is_file():
+            UPDATE_MOD.verify_kc_fileset((chk / "kc-x1e.macho").read_bytes(), "kc-x1e.macho")
         _, _, errs = UPDATE_MOD.BOOTARGS_MOD.check_file(chk / "unixnu.toml")
         if errs:
             raise RuntimeError("unixnu.toml preflight failed: " + "; ".join(errs))
@@ -785,6 +911,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Explicitly allow plaintext http:// for --lan-url on a trusted LAN",
     )
 
+    p_src = sub.add_parser(
+        "check-source",
+        help="Check GitHub branch commits directly (no Release assets required) for source-driven local/LAN builds",
+    )
+    add_target_opts(p_src)
+    p_src.add_argument("--github-repo", default=user_cfg.get("github_repo", DEFAULT_GITHUB_REPO))
+    p_src.add_argument("--branch", default="main", help="GitHub branch to track (default: main)")
+    p_src.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+
+    p_rec_src = sub.add_parser("record-source", help="Record locally installed upstream commit SHA for check-source")
+    p_rec_src.add_argument("--commit", default=None, help="Overall installed upstream commit SHA")
+    p_rec_src.add_argument("--metal-commit", default=None, help="Installed NativeAdrenoMetalV2 commit SHA")
+    p_rec_src.add_argument("--kernel-commit", default=None, help="Installed kernelcache commit SHA")
+
     def add_update_parser(name: str, help_text: str) -> None:
         sp = sub.add_parser(name, help=help_text)
         add_target_opts(sp)
@@ -810,6 +950,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sp.add_argument("--kc-profile", default="legacy", choices=("legacy", "26C60", "26C60-control"))
         sp.add_argument("--config", type=Path, default=ROOT / "config" / "unixnu.toml")
         sp.add_argument("--version", default=None)
+        sp.add_argument("--sign-key", type=Path, default=None, help="Ed25519 private key JSON (for --from-local-build)")
+        sp.add_argument("--release-seq", type=int, default=None, help="Monotonic anti-rollback release_seq (for --from-local-build)")
+        sp.add_argument("--include-gpuaddon", action="store_true", help="Include kc-x1e.macho.gpuaddon when packing --from-local-build")
+        sp.add_argument("--allow-gpuaddon-overwrite", action="store_true", help="Explicitly confirm overwriting target ESP kc-x1e.macho.gpuaddon")
         sp.add_argument("--target-entry", default="x1e-updater", help="Boot entry id for UniXNU mailbox (default: x1e-updater)")
         sp.add_argument("--force", action="store_true", help="Stage update even if running kernel UUID already matches")
         sp.add_argument("--execute", action="store_true", help="Write verified OTA chunks + mailbox to iSC")
@@ -817,6 +961,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     add_update_parser("update", "Download/verify online OTA & stage closed-loop ESP/kernel update into iSC")
     add_update_parser("stage", "Alias for `update`")
+
+    p_confirm = sub.add_parser(
+        "confirm-boot",
+        help="Confirm current macOS boot is healthy (writes Mode=3 CONFIRM_HEALTHY on iSC to disarm 2-strike fallback)",
+    )
+    add_target_opts(p_confirm)
 
     p_rec = sub.add_parser("recovery", help="Reboot once directly into On-ESP Wi-Fi Recovery (`x1e-updater`)")
     add_target_opts(p_rec)
@@ -869,6 +1019,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(st, indent=2, ensure_ascii=False))
             return 0
 
+        if args.cmd == "record-source":
+            rec = load_installed_source()
+            if args.commit:
+                rec["commit"] = args.commit.strip()
+            if args.metal_commit:
+                rec["metal_commit"] = args.metal_commit.strip()
+            if args.kernel_commit:
+                rec["kernel_commit"] = args.kernel_commit.strip()
+            rec["updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            save_installed_source(rec)
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+            return 0
+
+        if args.cmd == "check-source":
+            st = query_target_status(
+                target=args.target,
+                ssh_key=args.ssh_key,
+                ssh_port=args.ssh_port,
+                isc_mount=args.isc_mount,
+            )
+            rec = load_installed_source()
+            staged = st.get("staged_meta") if isinstance(st.get("staged_meta"), dict) else {}
+            installed_commit = (
+                rec.get("commit")
+                or rec.get("metal_commit")
+                or rec.get("kernel_commit")
+                or staged.get("commit")
+            )
+            info = fetch_github_source_updates(args.github_repo, args.branch, installed_commit)
+            if args.json:
+                print(json.dumps(info, indent=2, ensure_ascii=False))
+                return 0
+            print(f"=== X1E macOS Source-Driven Update Check (GitHub {info['repo']} @ {info['branch']}) ===")
+            print(f"  Current host   : {st.get('hostname')} ({st.get('kernel_version')})")
+            print(f"  Installed ref  : {info['installed_commit'] or 'unknown (not yet recorded)'}")
+            print(f"  Update channel : source ({info['branch']} branch commits — builds locally, no Release needed)")
+            print(f"  Remote version : {info['branch']}@{info['remote_short']} (commit {info['remote_short']}, date={info['remote_date']})")
+            if info["scopes"]:
+                scope_str = ", ".join(f"{k}({v})" for k, v in info["scopes"].items())
+                print(f"  Bundle size    : {len(info['new_commits'])} new commit(s) [{scope_str}]")
+            else:
+                print(f"  Bundle size    : {len(info['new_commits'])} new commit(s)")
+            for c in info["new_commits"][:8]:
+                print(f"    - {c['sha']} {c['subject']}")
+            print()
+            if info["up_to_date"]:
+                print("  Status         : Up to date (installed source commit matches remote branch HEAD)")
+            else:
+                print("  Status         : Update available")
+            return 0
+
         if args.cmd == "check":
             st = query_target_status(
                 target=args.target,
@@ -913,6 +1114,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if first_lines:
                     print("  Release notes  : " + " | ".join(first_lines))
             print(f"\n  Status         : {'Up to date (running kernel matches remote release)' if up_to_date else 'Update available'}")
+            return 0
+
+        if args.cmd == "confirm-boot":
+            st = query_target_status(
+                target=args.target,
+                ssh_key=args.ssh_key,
+                ssh_port=args.ssh_port,
+                isc_mount=args.isc_mount,
+                auto_clean_applied=False,
+            )
+            resolved_isc = Path(st["isc_mount"])
+            if args.target:
+                raise RuntimeError("confirm-boot currently runs directly on the booted Yoga macOS target")
+            _ensure_local_isc_writable(resolved_isc)
+            staged = st.get("staged_meta") if isinstance(st.get("staged_meta"), dict) else {}
+            req_hex = str(staged.get("request_id") or "")
+            req_bytes = bytes.fromhex(req_hex) if len(req_hex) == 32 else None
+            mbox = ISC_MOD.stage_confirm_healthy_to_isc_dir(resolved_isc, request_id=req_bytes)
+            print(
+                f"Confirmed healthy boot on {resolved_isc} "
+                f"(Mode=3 CONFIRM_HEALTHY, seq={mbox.seq}, req={mbox.request_id_hex[:12]})."
+            )
             return 0
 
         if args.cmd == "cleanup":
@@ -1017,6 +1240,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     config_path=args.config,
                     version_tag=args.version,
                     channel=args.channel,
+                    sign_key=args.sign_key,
+                    release_seq=args.release_seq,
+                    include_gpuaddon=args.include_gpuaddon,
+                    allow_gpuaddon_overwrite=args.allow_gpuaddon_overwrite,
                 )
                 ota_tar = ISC_MOD.pack_ota_release_dir_to_tar(bundle_dir)
                 tar_sha = hashlib.sha256(ota_tar).hexdigest()

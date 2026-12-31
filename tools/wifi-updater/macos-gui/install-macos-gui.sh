@@ -61,6 +61,7 @@ sudo cp -f "$ROOT/tools/update.py" "$ROOT/tools/check-bootargs-len.py" /usr/loca
 sudo cp -f \
   "$ROOT/tools/wifi-updater/remote_ota.py" \
   "$ROOT/tools/wifi-updater/x1e_isc_ota.py" \
+  "$ROOT/tools/wifi-updater/x1e_ota_sign.py" \
   "$ROOT/tools/wifi-updater/publish_release.py" \
   /usr/local/share/x1e-ota/tools/wifi-updater/
 if [ -f "$ROOT/config/unixnu.toml" ]; then

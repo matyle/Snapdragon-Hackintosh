@@ -30,6 +30,7 @@ struct TargetStatus: Codable {
 }
 
 enum SourceMode: String, CaseIterable, Identifiable {
+    case githubSource = "GitHub 源码追踪"
     case github = "GitHub Releases"
     case lan = "自定义 HTTP/HTTPS 源"
     case localDir = "本地 OTA 目录"
@@ -277,7 +278,13 @@ final class UpdaterViewModel: ObservableObject {
             consoleLog = ""
         }
         var args = ["check"]
-        if sourceMode == .github {
+        if sourceMode == .githubSource {
+            args = [
+                "check-source",
+                "--github-repo", githubRepo.trimmingCharacters(in: .whitespacesAndNewlines),
+                "--branch", "main",
+            ]
+        } else if sourceMode == .github {
             args += [
                 "--github-repo", githubRepo.trimmingCharacters(in: .whitespacesAndNewlines),
                 "--channel", releaseChannel.rawValue,
@@ -338,6 +345,9 @@ final class UpdaterViewModel: ObservableObject {
             args.append("--force")
         }
         switch sourceMode {
+        case .githubSource:
+            phase = .failed("源码追踪模式已检测到最新提交。当前请先通过命令行或局域网构建机编好更新包后安装（自动编译管线配置中）。")
+            return
         case .github:
             args += [
                 "--github-repo", githubRepo.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -588,6 +598,19 @@ struct UpdaterMainView: View {
                     .pickerStyle(.segmented)
 
                     switch vm.sourceMode {
+                    case .githubSource:
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("GitHub 仓库:")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextField("sqlsec/Snapdragon-Hackintosh", text: $vm.githubRepo)
+                                    .textFieldStyle(.roundedBorder)
+                            }
+                            Text("直接监测上游 main 分支最新代码提交（不依赖 GitHub Release 二进制包），列出最新合入 PR 及受影响组件。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
                     case .github:
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {

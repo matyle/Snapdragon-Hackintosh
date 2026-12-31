@@ -1238,6 +1238,7 @@ def build_updater_bundle(
         shutil.copy2(ROOT / "tools/check-bootargs-len.py", root / "opt/x1e-updater/tools/check-bootargs-len.py")
         shutil.copy2(HERE / "x1e_net.py", root / "opt/x1e-updater/tools/wifi-updater/x1e_net.py")
         shutil.copy2(HERE / "x1e_isc_ota.py", root / "opt/x1e-updater/tools/wifi-updater/x1e_isc_ota.py")
+        shutil.copy2(HERE / "x1e_ota_sign.py", root / "opt/x1e-updater/tools/wifi-updater/x1e_ota_sign.py")
         shutil.copy2(HERE / "x1e_updater_ui.py", root / "opt/x1e-updater/tools/wifi-updater/x1e_updater_ui.py")
         shutil.copy2(ROOT / "config/unixnu.toml", root / "opt/x1e-updater/config/unixnu.toml")
 

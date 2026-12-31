@@ -59,6 +59,12 @@ ISC_MOD = importlib.util.module_from_spec(ISC_SPEC)
 sys.modules[ISC_SPEC.name] = ISC_MOD
 ISC_SPEC.loader.exec_module(ISC_MOD)
 
+SIGN_SPEC = importlib.util.spec_from_file_location("x1e_ota_sign", HERE / "x1e_ota_sign.py")
+assert SIGN_SPEC is not None and SIGN_SPEC.loader is not None
+SIGN_MOD = importlib.util.module_from_spec(SIGN_SPEC)
+sys.modules[SIGN_SPEC.name] = SIGN_MOD
+SIGN_SPEC.loader.exec_module(SIGN_MOD)
+
 ISC_PART_GUID = uuid.UUID("69646961-6700-11AA-AA11-00306543ECAC")
 EFI_GLOBAL_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 ALLOWED_GITHUB_HOSTS = frozenset(
@@ -425,7 +431,12 @@ class EspMountManager:
     def last_applied_ota(self) -> dict:
         return load_json_safe(self.updater_dir / "last_applied_ota.json", {"last_seq": 0, "last_request_id": ""})
 
-    def record_applied_ota_state(self, record: dict, consumed_mbox: Optional[ISC_MOD.IscMailbox] = None) -> None:
+    def record_applied_ota_state(
+        self,
+        record: dict,
+        consumed_mbox: Optional[ISC_MOD.IscMailbox] = None,
+        arm_health_attempts: int = 0,
+    ) -> None:
         self.remount(True)
         try:
             blob = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -437,6 +448,15 @@ class EspMountManager:
                     consumed_mbox.request_id,
                     writer=UPDATE_MOD.atomic_write_verified,
                 )
+                if arm_health_attempts > 0:
+                    ISC_MOD.arm_boot_health_trial(
+                        self.updater_dir,
+                        seq=consumed_mbox.seq,
+                        pending_request_id=consumed_mbox.request_id,
+                        attempts=arm_health_attempts,
+                        target_entry_id="macos",
+                        fallback_entry_id="macos-prev",
+                    )
         finally:
             if hasattr(os, "sync"):
                 os.sync()
@@ -716,9 +736,13 @@ def apply_staged_manifest_dir_to_esp(
     cfg_stage: Path,
     manifest: dict,
     updater_stage: Optional[Dict[str, Path]] = None,
+    *,
+    allow_gpuaddon_overwrite: bool = False,
 ) -> UPDATE_MOD.EspUpdatePlan:
-    """Complete missing local sidecars (`.adt`/`.trustcache`), verify static TrustCache linkage
-    and full DarwinBoot preflight, and atomically apply onto `esp` with a persistent on-ESP backup.
+    """Complete missing local sidecars (`.adt`/`.trustcache`/`.gpuaddon`, and `kc-x1e.macho` for
+    open-source-only public releases), require explicit confirmation before overwriting an existing
+    `.gpuaddon`, verify static TrustCache linkage and full DarwinBoot preflight, and atomically
+    apply onto `esp` with a persistent on-ESP backup.
     """
     ux = esp.unixnu_dir
     for local_sidecar in ("kc-x1e.macho.adt", "kc-x1e.macho.trustcache"):
@@ -730,6 +754,30 @@ def apply_staged_manifest_dir_to_esp(
                     f"Missing machine-local {local_sidecar} on ESP; cannot assemble public OTA bundle"
                 )
             shutil.copy2(installed_sc, staged_sc)
+
+    # Open-source-only public releases omit `kc-x1e.macho`; preserve the installed kernelcache on ESP.
+    staged_kc = efi_stage / "kc-x1e.macho"
+    if not staged_kc.is_file():
+        installed_kc = ux / "Payloads" / "kc-x1e.macho"
+        if not installed_kc.is_file():
+            raise RuntimeError("Missing Payloads/kc-x1e.macho on ESP; cannot apply open-source-only EFI update")
+        shutil.copy2(installed_kc, staged_kc)
+
+    # Requirement #4: Preserve machine-local `.gpuaddon` (may embed Wi-Fi credentials / BT firmware).
+    # If absent from bundle, keep existing ESP file; if present and differs, require explicit confirmation.
+    staged_addon = efi_stage / "kc-x1e.macho.gpuaddon"
+    installed_addon = ux / "Payloads" / "kc-x1e.macho.gpuaddon"
+    if not staged_addon.is_file():
+        if installed_addon.is_file():
+            shutil.copy2(installed_addon, staged_addon)
+    elif installed_addon.is_file():
+        if UPDATE_MOD.sha256_file(staged_addon) != UPDATE_MOD.sha256_file(installed_addon):
+            explicit_ok = bool(allow_gpuaddon_overwrite or manifest.get("allow_gpuaddon_overwrite"))
+            if not explicit_ok:
+                raise RuntimeError(
+                    "OTA bundle includes a modified kc-x1e.macho.gpuaddon which could overwrite "
+                    "machine-local Wi-Fi/BT firmware; confirm explicitly (--allow-gpuaddon-overwrite) to proceed"
+                )
 
     req_tc_sha = manifest.get("requires_trustcache_sha256")
     if isinstance(req_tc_sha, str) and req_tc_sha.strip():
@@ -872,8 +920,19 @@ def discover_isc_source_on_linux() -> Optional[Path]:
 def maybe_apply_staged_isc_ota(
     esp: EspMountManager,
     isc_source: Optional[Path] = None,
+    *,
+    allow_gpuaddon_overwrite: bool = False,
 ) -> Tuple[bool, Optional[dict]]:
-    """Unattended closed-loop OTA applier triggered when macOS staged `X1EMBOX1` (`mode=2`) on iSC."""
+    """Unattended closed-loop OTA applier triggered when macOS staged `X1EMBOX1` (`mode=2`) on iSC.
+
+    Security & safety gates enforced before any ESP write:
+    1. Ed25519 detached signature (`update-manifest.json.sig`) verified against ESP/initramfs
+       `trusted_pubkeys.json` (fail-closed against unprivileged macOS tampering).
+    2. Strictly monotonic anti-rollback `release_seq` check against `last_applied_ota.json`.
+    3. Machine-local `.gpuaddon` preserved when omitted, or requires explicit confirmation.
+    4. Dual-slot `X1EHLTH1` boot-health guard armed (`attempts=2`) so 2 consecutive boot failures
+       automatically fall back to `macos-prev` in `UniXNU.efi`.
+    """
     src = isc_source if isc_source is not None else discover_isc_source_on_linux()
     if src is None or not src.exists():
         return False, None
@@ -906,6 +965,27 @@ def maybe_apply_staged_isc_ota(
             work = Path(td)
             raw_dir = work / "extracted"
             manifest = ISC_MOD.extract_and_verify_ota_tar(tar_bytes, raw_dir)
+
+            # Gate 1: Ed25519 signature verification (fail-closed)
+            trusted_keys = SIGN_MOD.load_trusted_pubkeys(
+                [
+                    esp.updater_dir / SIGN_MOD.TRUSTED_PUBKEYS_FILENAME,
+                    Path("/etc/x1e-updater") / SIGN_MOD.TRUSTED_PUBKEYS_FILENAME,
+                ]
+            )
+            manifest_raw = (raw_dir / "update-manifest.json").read_bytes()
+            sig_p = raw_dir / SIGN_MOD.SIG_FILENAME
+            sig_raw = sig_p.read_bytes() if sig_p.is_file() else None
+            matched_key_id = SIGN_MOD.verify_manifest_signature(manifest_raw, sig_raw, trusted_keys)
+
+            # Gate 2: Monotonic anti-rollback check
+            prev_release_seq = int(prev.get("last_release_seq", 0))
+            release_seq = SIGN_MOD.verify_anti_rollback(
+                manifest,
+                last_applied_release_seq=prev_release_seq,
+                allow_same_seq=False,
+            )
+
             efi_stage = work / "efi"
             efi_stage.mkdir(parents=True)
             cfg_stage = work / "unixnu.toml"
@@ -927,21 +1007,32 @@ def maybe_apply_staged_isc_ota(
                 elif esp_rel in UPDATER_SELF_RELS:
                     updater_stage[esp_rel] = raw_dir / asset_name
 
-            apply_staged_manifest_dir_to_esp(esp, efi_stage, cfg_stage, manifest, updater_stage=updater_stage)
+            apply_staged_manifest_dir_to_esp(
+                esp,
+                efi_stage,
+                cfg_stage,
+                manifest,
+                updater_stage=updater_stage,
+                allow_gpuaddon_overwrite=allow_gpuaddon_overwrite,
+            )
 
         record = {
             "status": "ok",
             "last_seq": mbox.seq,
             "last_request_id": mbox.request_id_hex,
+            "last_release_seq": release_seq,
+            "verified_key_id": matched_key_id,
             "payload_sha256": mbox.payload_sha256_hex,
             "version": manifest.get("version", "unknown"),
             "commit": manifest.get("commit", "unknown"),
             "profile": manifest.get("profile", "legacy"),
             "applied_utc": ts,
         }
-        esp.record_applied_ota_state(record, consumed_mbox=mbox)
+        # Gate 3: Arm dual-slot boot-health trial (2 consecutive failed boots -> auto-fallback to macos-prev)
+        esp.record_applied_ota_state(record, consumed_mbox=mbox, arm_health_attempts=2)
         print(
-            f"[X1E Auto-OTA] Successfully applied OTA {record['version']} ({record['commit']}); rebooting to macOS...",
+            f"[X1E Auto-OTA] Successfully applied signed OTA {record['version']} ({record['commit']}, "
+            f"key={matched_key_id}, release_seq={release_seq}); armed 2-strike boot-health guard; rebooting to macOS...",
             flush=True,
         )
     except Exception as exc:
@@ -949,6 +1040,7 @@ def maybe_apply_staged_isc_ota(
             "status": "error",
             "last_seq": mbox.seq,
             "last_request_id": mbox.request_id_hex,
+            "last_release_seq": int(prev.get("last_release_seq", 0)),
             "payload_sha256": mbox.payload_sha256_hex,
             "error": str(exc),
             "traceback": traceback.format_exc()[-1500:],

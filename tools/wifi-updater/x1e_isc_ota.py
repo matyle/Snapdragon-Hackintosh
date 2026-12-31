@@ -57,6 +57,7 @@ MBOX_VERSION = 1
 MBOX_MODE_DISARMED = 0
 MBOX_MODE_BOOT_ONCE = 1
 MBOX_MODE_APPLY_OTA_ONCE = 2
+MBOX_MODE_CONFIRM_HEALTHY = 3
 
 # Matches `UNIXNU_ISC_MAILBOX` in `patches/efi/unixnu-isc-boot-mailbox.patch` (152 bytes)
 MBOX_HDR_FMT = "<8sIIQ16sIIQ32s64s"
@@ -70,6 +71,17 @@ CONSUMED_SLOT_FMT = "<8sIIQ16s"
 CONSUMED_SLOT_SIZE = struct.calcsize(CONSUMED_SLOT_FMT)
 assert CONSUMED_SLOT_SIZE == 40
 CONSUMED_SLOT_NAMES: Tuple[str, str] = ("last_mailbox_a.bin", "last_mailbox_b.bin")
+
+# Matches `UNIXNU_ISC_BOOT_HEALTH_SLOT` in `patches/efi/unixnu-isc-boot-mailbox.patch` (176 bytes)
+HEALTH_MAGIC = b"X1EHLTH1"
+HEALTH_VERSION = 1
+HEALTH_STATE_CONFIRMED = 0
+HEALTH_STATE_PENDING = 1
+HEALTH_STATE_FALLBACK = 2
+HEALTH_SLOT_FMT = "<8sIIQ16sII64s64s"
+HEALTH_SLOT_SIZE = struct.calcsize(HEALTH_SLOT_FMT)
+assert HEALTH_SLOT_SIZE == 176
+HEALTH_SLOT_NAMES: Tuple[str, str] = ("boot_health_a.bin", "boot_health_b.bin")
 
 # 36-byte chunk header with per-4KiB IEEE CRC32 (`chunk_crc32` at offset 24..28 zeroed during CRC)
 CHUNK_MAGIC = b"X1EOTAC2"
@@ -453,6 +465,8 @@ def pack_ota_release_dir_to_tar(ota_dir: Path) -> bytes:
         raise IscOtaError(f"missing {manifest_p}")
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     names = ["update-manifest.json"]
+    if (ota_dir / "update-manifest.json.sig").is_file():
+        names.append("update-manifest.json.sig")
     for asset_name in sorted(manifest.get("files", {}).keys()):
         ap = ota_dir / asset_name
         if not ap.is_file():
@@ -566,6 +580,140 @@ def stage_boot_once_to_isc_dir(isc_dir: Path, target_entry_id: str) -> IscMailbo
         wdir / STAGE_META_FILENAME,
         (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
+    return mbox
+
+
+@dataclass(frozen=True)
+class BootHealthSlot:
+    seq: int
+    pending_request_id: bytes  # 16 bytes
+    state: int
+    remaining_attempts: int
+    target_entry_id: str
+    fallback_entry_id: str
+
+
+def pack_boot_health_slot(slot: BootHealthSlot) -> bytes:
+    if len(slot.pending_request_id) != 16:
+        raise ValueError("pending_request_id must be 16 bytes")
+    tgt = slot.target_entry_id.encode("ascii")[:63].ljust(64, b"\x00")
+    fb = slot.fallback_entry_id.encode("ascii")[:63].ljust(64, b"\x00")
+    zero_crc = struct.pack(
+        HEALTH_SLOT_FMT,
+        HEALTH_MAGIC,
+        HEALTH_VERSION,
+        0,
+        slot.seq,
+        slot.pending_request_id,
+        slot.state,
+        slot.remaining_attempts,
+        tgt,
+        fb,
+    )
+    crc = zlib.crc32(zero_crc) & 0xFFFFFFFF
+    return struct.pack(
+        HEALTH_SLOT_FMT,
+        HEALTH_MAGIC,
+        HEALTH_VERSION,
+        crc,
+        slot.seq,
+        slot.pending_request_id,
+        slot.state,
+        slot.remaining_attempts,
+        tgt,
+        fb,
+    )
+
+
+def unpack_boot_health_slot(raw: bytes) -> Optional[BootHealthSlot]:
+    if len(raw) != HEALTH_SLOT_SIZE or raw[:8] != HEALTH_MAGIC:
+        return None
+    magic, ver, saved_crc, seq, rid, state, rem, tgt_raw, fb_raw = struct.unpack(HEALTH_SLOT_FMT, raw)
+    if magic != HEALTH_MAGIC or ver != HEALTH_VERSION or seq == 0:
+        return None
+    scratch = bytearray(raw)
+    struct.pack_into("<I", scratch, 12, 0)
+    if (zlib.crc32(scratch) & 0xFFFFFFFF) != saved_crc:
+        return None
+    tgt = tgt_raw.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+    fb = fb_raw.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+    return BootHealthSlot(
+        seq=seq,
+        pending_request_id=rid,
+        state=state,
+        remaining_attempts=rem,
+        target_entry_id=tgt,
+        fallback_entry_id=fb,
+    )
+
+
+def read_boot_health_state(updater_dir: Path) -> Tuple[Optional[BootHealthSlot], int]:
+    """Read dual-slot A/B boot-health state from `<ESP>/EFI/UniXNU/Updater/boot_health_{a,b}.bin`."""
+    best: Optional[BootHealthSlot] = None
+    active_slot = 1
+    for idx, name in enumerate(HEALTH_SLOT_NAMES):
+        p = updater_dir / name
+        if not p.is_file():
+            continue
+        try:
+            cand = unpack_boot_health_slot(p.read_bytes())
+        except OSError:
+            cand = None
+        if cand is not None and (best is None or cand.seq >= best.seq):
+            best = cand
+            active_slot = idx
+    return best, active_slot
+
+
+def arm_boot_health_trial(
+    updater_dir: Path,
+    *,
+    seq: int,
+    pending_request_id: bytes,
+    attempts: int = 2,
+    target_entry_id: str = "macos",
+    fallback_entry_id: str = "macos-prev",
+) -> BootHealthSlot:
+    """Arm dual-slot `X1EHLTH1` boot-health guard after flashing a new kernelcache to ESP."""
+    prev, active_slot = read_boot_health_state(updater_dir)
+    next_seq = max(seq, (prev.seq + 1) if prev else 1)
+    next_slot_idx = 1 if active_slot == 0 else 0
+    rec = BootHealthSlot(
+        seq=next_seq,
+        pending_request_id=pending_request_id,
+        state=HEALTH_STATE_PENDING,
+        remaining_attempts=max(1, int(attempts)),
+        target_entry_id=target_entry_id,
+        fallback_entry_id=fallback_entry_id,
+    )
+    _fsync_write_atomic(updater_dir / HEALTH_SLOT_NAMES[next_slot_idx], pack_boot_health_slot(rec))
+    return rec
+
+
+def stage_confirm_healthy_to_isc_dir(
+    isc_dir: Path,
+    *,
+    request_id: Optional[bytes] = None,
+    target_entry_id: str = "macos",
+) -> IscMailbox:
+    """Write a monotonic `Mode = 3` (`CONFIRM_HEALTHY`) `X1EMBOX1` block on `iSC` so `UniXNU.efi`
+    marks the pending trial boot as `CONFIRMED` on the next reboot (no ESP write from macOS).
+    """
+    if not isc_dir.is_dir():
+        raise IscOtaError(f"iSC staging mount directory does not exist: {isc_dir}")
+    seq = _next_monotonic_seq(isc_dir)
+    rid = request_id if (request_id is not None and len(request_id) == 16) else secrets.token_bytes(16)
+    wdir = resolve_isc_writable_dir(isc_dir)
+    mbox = IscMailbox(
+        seq=seq,
+        request_id=rid,
+        mode=MBOX_MODE_CONFIRM_HEALTHY,
+        total_chunks=0,
+        total_bytes=0,
+        payload_sha256=b"\x00" * 32,
+        target_entry_id=target_entry_id,
+    )
+    _fsync_write_atomic(wdir / MAILBOX_FILENAME, pack_mailbox_block(mbox) * 4)
     return mbox
 
 
