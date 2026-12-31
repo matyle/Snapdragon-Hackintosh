@@ -18,7 +18,7 @@ new file mode 100644
 index 0000000..f1e72c9
 --- /dev/null
 +++ b/UniXNUPkg/Library/UniXNULib/Mailbox.c
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,773 @@
 +/** @file
 +  One-shot iSC boot mailbox reader for hands-free macOS online OTA and OS switch.
 +
@@ -50,9 +50,14 @@ index 0000000..f1e72c9
 +#define X1E_MBOX_SCAN_PAGES_MIN   256U   // 1 MiB fallback DMA read window
 +#define X1E_ISC_MAX_BYTES         (640ULL * 1024ULL * 1024ULL)
 +
-+#define X1E_MBOX_MODE_DISARMED    0U
-+#define X1E_MBOX_MODE_BOOT_ONCE   1U
-+#define X1E_MBOX_MODE_APPLY_OTA   2U
++#define X1E_MBOX_MODE_DISARMED         0U
++#define X1E_MBOX_MODE_BOOT_ONCE        1U
++#define X1E_MBOX_MODE_APPLY_OTA        2U
++#define X1E_MBOX_MODE_CONFIRM_HEALTHY  3U
++
++#define X1E_HEALTH_STATE_CONFIRMED     0U
++#define X1E_HEALTH_STATE_PENDING       1U
++#define X1E_HEALTH_STATE_FALLBACK      2U
 +
 +#pragma pack(push, 1)
 +typedef struct {
@@ -61,7 +66,7 @@ index 0000000..f1e72c9
 +  UINT32  HeaderCrc32;       // IEEE CRC32 over 4096B block with HeaderCrc32 = 0
 +  UINT64  Seq;               // Strictly monotonic microsecond sequence
 +  UINT8   RequestId[16];     // Random 128-bit request nonce
-+  UINT32  Mode;              // 0 = disarmed tombstone, 1 = boot-once, 2 = apply-ota-once
++  UINT32  Mode;              // 0 = disarmed, 1 = boot-once, 2 = apply-ota-once, 3 = confirm-healthy
 +  UINT32  TotalChunks;
 +  UINT64  TotalBytes;
 +  UINT8   PayloadSha256[32];
@@ -75,6 +80,18 @@ index 0000000..f1e72c9
 +  UINT64  ConsumedSeq;
 +  UINT8   ConsumedRequestId[16];
 +} UNIXNU_ISC_CONSUMED_SLOT;
++
++typedef struct {
++  CHAR8   Magic[8];               // "X1EHLTH1"
++  UINT32  Version;                // 1
++  UINT32  Crc32;                  // IEEE CRC32 over 176B struct with Crc32 = 0
++  UINT64  Seq;                    // Strictly monotonic sequence
++  UINT8   PendingRequestId[16];   // OTA request nonce awaiting macOS desktop confirmation
++  UINT32  State;                  // 0 = confirmed, 1 = pending trial, 2 = fallback active
++  UINT32  RemainingAttempts;      // Initialized to 2; decremented per boot; 0 -> fallback
++  CHAR8   TargetEntryId[64];      // Primary entry under trial (e.g. "macos")
++  CHAR8   FallbackEntryId[64];    // Safe fallback entry (e.g. "macos-prev")
++} UNIXNU_ISC_BOOT_HEALTH_SLOT;
 +#pragma pack(pop)
 +
 +STATIC EFI_GUID mAppleApfsIscGuid = {
@@ -84,6 +101,11 @@ index 0000000..f1e72c9
 +STATIC CONST CHAR16 *mConsumedSlotPaths[2] = {
 +  L"\\EFI\\UniXNU\\Updater\\last_mailbox_a.bin",
 +  L"\\EFI\\UniXNU\\Updater\\last_mailbox_b.bin"
++};
++
++STATIC CONST CHAR16 *mHealthSlotPaths[2] = {
++  L"\\EFI\\UniXNU\\Updater\\boot_health_a.bin",
++  L"\\EFI\\UniXNU\\Updater\\boot_health_b.bin"
 +};
 +
 +STATIC
@@ -311,6 +333,192 @@ index 0000000..f1e72c9
 +
 +STATIC
 +BOOLEAN
++ValidateHealthSlot (
++  IN  CONST VOID                   *Raw,
++  IN  UINTN                        Size,
++  OUT UNIXNU_ISC_BOOT_HEALTH_SLOT  *OutSlot
++  )
++{
++  UNIXNU_ISC_BOOT_HEALTH_SLOT  Temp;
++  UINT32                       SavedCrc;
++  UINT32                       CalcCrc;
++
++  if ((Raw == NULL) || (Size != sizeof (UNIXNU_ISC_BOOT_HEALTH_SLOT))) {
++    return FALSE;
++  }
++
++  CopyMem (&Temp, Raw, sizeof (Temp));
++  if ((CompareMem (Temp.Magic, "X1EHLTH1", 8) != 0) || (Temp.Version != 1) || (Temp.Seq == 0)) {
++    return FALSE;
++  }
++
++  SavedCrc   = Temp.Crc32;
++  Temp.Crc32 = 0;
++  CalcCrc    = 0;
++  if (EFI_ERROR (gBS->CalculateCrc32 (&Temp, sizeof (Temp), &CalcCrc)) || (CalcCrc != SavedCrc)) {
++    return FALSE;
++  }
++
++  Temp.Crc32 = SavedCrc;
++  Temp.TargetEntryId[sizeof (Temp.TargetEntryId) - 1]     = '\0';
++  Temp.FallbackEntryId[sizeof (Temp.FallbackEntryId) - 1] = '\0';
++  *OutSlot = Temp;
++  return TRUE;
++}
++
++STATIC
++VOID
++ReadHealthState (
++  IN  EFI_HANDLE                   Volume,
++  OUT UNIXNU_ISC_BOOT_HEALTH_SLOT  *BestState,
++  OUT UINTN                        *ActiveSlotIndex,
++  OUT BOOLEAN                      *HaveValidOut,
++  OUT BOOLEAN                      *CorruptWithoutValid
++  )
++{
++  UINTN                        Slot;
++  VOID                         *Data;
++  UINTN                        Size;
++  UNIXNU_ISC_BOOT_HEALTH_SLOT  Cand;
++  BOOLEAN                      HaveValid;
++  BOOLEAN                      SawAnyFile;
++
++  ZeroMem (BestState, sizeof (*BestState));
++  *ActiveSlotIndex     = 1;
++  *HaveValidOut        = FALSE;
++  *CorruptWithoutValid = FALSE;
++  HaveValid            = FALSE;
++  SawAnyFile           = FALSE;
++
++  for (Slot = 0; Slot < 2; Slot++) {
++    Data = NULL;
++    Size = 0;
++    if (!EFI_ERROR (UniXNUReadFile (Volume, (CHAR16 *)mHealthSlotPaths[Slot], &Data, &Size))) {
++      SawAnyFile = TRUE;
++      if (ValidateHealthSlot (Data, Size, &Cand)) {
++        if (!HaveValid || (Cand.Seq >= BestState->Seq)) {
++          *BestState       = Cand;
++          *ActiveSlotIndex = Slot;
++          HaveValid        = TRUE;
++        }
++      }
++      FreePool (Data);
++    }
++  }
++
++  *HaveValidOut = HaveValid;
++  if (SawAnyFile && !HaveValid) {
++    *CorruptWithoutValid = TRUE;
++  }
++}
++
++STATIC
++EFI_STATUS
++WriteHealthStateSlot (
++  IN EFI_HANDLE                         Volume,
++  IN UINTN                              TargetSlot,
++  IN CONST UNIXNU_ISC_BOOT_HEALTH_SLOT  *NewState
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *Dir;
++  EFI_FILE_PROTOCOL                *File;
++  UNIXNU_ISC_BOOT_HEALTH_SLOT      SlotBuf;
++  UINT32                           CalcCrc;
++  UINTN                            WriteSize;
++
++  if ((Volume == NULL) || (TargetSlot >= 2) || (NewState == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  CopyMem (&SlotBuf, NewState, sizeof (SlotBuf));
++  CopyMem (SlotBuf.Magic, "X1EHLTH1", 8);
++  SlotBuf.Version = 1;
++  SlotBuf.Crc32   = 0;
++  SlotBuf.TargetEntryId[sizeof (SlotBuf.TargetEntryId) - 1]     = '\0';
++  SlotBuf.FallbackEntryId[sizeof (SlotBuf.FallbackEntryId) - 1] = '\0';
++  CalcCrc = 0;
++  Status  = gBS->CalculateCrc32 (&SlotBuf, sizeof (SlotBuf), &CalcCrc);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  SlotBuf.Crc32 = CalcCrc;
++
++  Status = gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = Fs->OpenVolume (Fs, &Root);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Dir = NULL;
++  Status = Root->Open (Root, &Dir, L"\\EFI", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY);
++  if (!EFI_ERROR (Status) && (Dir != NULL)) { Dir->Close (Dir); }
++  Dir = NULL;
++  Status = Root->Open (Root, &Dir, L"\\EFI\\UniXNU", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY);
++  if (!EFI_ERROR (Status) && (Dir != NULL)) { Dir->Close (Dir); }
++  Dir = NULL;
++  Status = Root->Open (Root, &Dir, L"\\EFI\\UniXNU\\Updater", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY);
++  if (EFI_ERROR (Status)) {
++    Root->Close (Root);
++    return Status;
++  }
++  Dir->Close (Dir);
++
++  File = NULL;
++  Status = Root->Open (Root, &File, (CHAR16 *)mHealthSlotPaths[TargetSlot], EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
++  if (!EFI_ERROR (Status) && (File != NULL)) {
++    (VOID)File->Delete (File);
++  }
++
++  File = NULL;
++  Status = Root->Open (Root, &File, (CHAR16 *)mHealthSlotPaths[TargetSlot], EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
++  Root->Close (Root);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  WriteSize = sizeof (SlotBuf);
++  Status    = File->Write (File, &WriteSize, &SlotBuf);
++  if (!EFI_ERROR (Status) && (WriteSize != sizeof (SlotBuf))) {
++    Status = EFI_DEVICE_ERROR;
++  }
++  if (!EFI_ERROR (Status)) {
++    Status = File->Flush (File);
++  }
++  File->Close (File);
++  return Status;
++}
++
++STATIC
++BOOLEAN
++FindEntryIndexById (
++  IN  UNIXNU_CONFIG  *Config,
++  IN  CONST CHAR8    *EntryId,
++  OUT UINTN          *OutEntryIndex
++  )
++{
++  UINTN  Idx;
++
++  if ((Config == NULL) || (EntryId == NULL) || (EntryId[0] == '\0') || (OutEntryIndex == NULL)) {
++    return FALSE;
++  }
++  for (Idx = 0; Idx < Config->EntryCount; Idx++) {
++    if ((Config->Entries[Idx].Id != NULL) && (AsciiStrCmp (Config->Entries[Idx].Id, EntryId) == 0)) {
++      *OutEntryIndex = Idx;
++      return TRUE;
++    }
++  }
++  return FALSE;
++}
++
++STATIC
++BOOLEAN
 +ScanPartitionForBestMailbox (
 +  IN  EFI_BLOCK_IO_PROTOCOL  *BlockIo,
 +  OUT UNIXNU_ISC_MAILBOX     *BestOut
@@ -463,46 +671,125 @@ index 0000000..f1e72c9
 +  }
 +
 +  FreePool (Handles);
-+  if (!HaveBest) {
-+    return FALSE;
-+  }
 +
-+  // Mode 0 is an explicit disarm tombstone superseding all older APFS CoW blocks.
-+  if (Best.Mode == X1E_MBOX_MODE_DISARMED) {
-+    return FALSE;
-+  }
-+
-+  if ((Best.Mode != X1E_MBOX_MODE_BOOT_ONCE) && (Best.Mode != X1E_MBOX_MODE_APPLY_OTA)) {
-+    UniXNULog ("mailbox: ignoring unknown mode %u", Best.Mode);
-+    return FALSE;
-+  }
-+
-+  ReadConsumedState (Config->Volume, &Consumed, &ActiveSlot, &CorruptWithoutValid);
-+  if (CorruptWithoutValid) {
-+    UniXNULog ("mailbox: consumed-state slots corrupted with no valid fallback; refusing mailbox to prevent boot loop");
-+    return FALSE;
-+  }
-+
-+  if ((Best.Seq <= Consumed.ConsumedSeq) ||
-+      (CompareMem (Best.RequestId, Consumed.ConsumedRequestId, sizeof (Best.RequestId)) == 0))
++  //
++  // Phase 1: Consume unconsumed one-shot mailbox requests (Mode 1 = BOOT_ONCE, Mode 2 = APPLY_OTA).
++  //
++  if (HaveBest &&
++      ((Best.Mode == X1E_MBOX_MODE_BOOT_ONCE) || (Best.Mode == X1E_MBOX_MODE_APPLY_OTA)))
 +  {
-+    return FALSE;
++    ReadConsumedState (Config->Volume, &Consumed, &ActiveSlot, &CorruptWithoutValid);
++    if (CorruptWithoutValid) {
++      UniXNULog ("mailbox: consumed-state slots corrupted with no valid fallback; refusing mailbox to prevent boot loop");
++      return FALSE;
++    }
++
++    if ((Best.Seq > Consumed.ConsumedSeq) &&
++        (CompareMem (Best.RequestId, Consumed.ConsumedRequestId, sizeof (Best.RequestId)) != 0))
++    {
++      if (FindEntryIndexById (Config, Best.TargetEntryId, OutEntryIndex)) {
++        NextSlot = (ActiveSlot == 0) ? 1 : 0;
++        Status   = WriteConsumedStateSlot (Config->Volume, NextSlot, Best.Seq, Best.RequestId);
++        if (EFI_ERROR (Status)) {
++          UniXNULog ("mailbox: failed recording dual-slot consumed state on ESP (%r); ignoring mailbox", Status);
++          return FALSE;
++        }
++        return TRUE;
++      }
++      UniXNULog ("mailbox: requested entry '%a' not found in config", Best.TargetEntryId);
++    }
++  } else if (HaveBest &&
++             (Best.Mode != X1E_MBOX_MODE_DISARMED) &&
++             (Best.Mode != X1E_MBOX_MODE_CONFIRM_HEALTHY))
++  {
++    UniXNULog ("mailbox: ignoring unknown mode %u", Best.Mode);
 +  }
 +
-+  for (Idx = 0; Idx < Config->EntryCount; Idx++) {
-+    if ((Config->Entries[Idx].Id != NULL) && (AsciiStrCmp (Config->Entries[Idx].Id, Best.TargetEntryId) == 0)) {
-+      NextSlot = (ActiveSlot == 0) ? 1 : 0;
-+      Status   = WriteConsumedStateSlot (Config->Volume, NextSlot, Best.Seq, Best.RequestId);
-+      if (EFI_ERROR (Status)) {
-+        UniXNULog ("mailbox: failed recording dual-slot consumed state on ESP (%r); ignoring mailbox", Status);
++  //
++  // Phase 2: Dual-slot boot-health guard for automatic fallback after 2 consecutive failed boots.
++  //
++  {
++    UNIXNU_ISC_BOOT_HEALTH_SLOT  Health;
++    UINTN                        HealthSlot;
++    BOOLEAN                      HealthValid;
++    BOOLEAN                      HealthCorrupt;
++    UINTN                        NextHealthSlot;
++    BOOLEAN                      IsConfirmed;
++
++    ReadHealthState (Config->Volume, &Health, &HealthSlot, &HealthValid, &HealthCorrupt);
++    if (!HealthValid) {
++      if (HealthCorrupt) {
++        UniXNULog ("mailbox: boot-health slots corrupted; falling back to 'macos-prev' if available");
++        return FindEntryIndexById (Config, "macos-prev", OutEntryIndex);
++      }
++      return FALSE;
++    }
++
++    if (Health.State == X1E_HEALTH_STATE_CONFIRMED) {
++      return FALSE;
++    }
++
++    IsConfirmed = FALSE;
++    if (HaveBest) {
++      if ((Best.Mode == X1E_MBOX_MODE_CONFIRM_HEALTHY) &&
++          ((CompareMem (Best.RequestId, Health.PendingRequestId, sizeof (Best.RequestId)) == 0) ||
++           (Best.Seq > Health.Seq)))
++      {
++        IsConfirmed = TRUE;
++      } else if ((Best.Mode == X1E_MBOX_MODE_DISARMED) && (Best.Seq > Health.Seq)) {
++        IsConfirmed = TRUE;
++      }
++    }
++
++    if (IsConfirmed) {
++      Health.State             = X1E_HEALTH_STATE_CONFIRMED;
++      Health.RemainingAttempts = 0;
++      Health.Seq               = (Best.Seq > Health.Seq) ? Best.Seq : (Health.Seq + 1);
++      NextHealthSlot           = (HealthSlot == 0) ? 1 : 0;
++      (VOID)WriteHealthStateSlot (Config->Volume, NextHealthSlot, &Health);
++      UniXNULog ("mailbox: trial boot confirmed healthy via iSC");
++      return FALSE;
++    }
++
++    if (Health.State == X1E_HEALTH_STATE_FALLBACK) {
++      const CHAR8 *FbId = (Health.FallbackEntryId[0] != '\0') ? Health.FallbackEntryId : "macos-prev";
++      UniXNULog ("mailbox: fallback guard active; booting '%a'", FbId);
++      return FindEntryIndexById (Config, FbId, OutEntryIndex);
++    }
++
++    if (Health.State == X1E_HEALTH_STATE_PENDING) {
++      NextHealthSlot = (HealthSlot == 0) ? 1 : 0;
++      if (Health.RemainingAttempts > 0) {
++        Health.RemainingAttempts -= 1;
++        Health.Seq               += 1;
++        Status = WriteHealthStateSlot (Config->Volume, NextHealthSlot, &Health);
++        if (EFI_ERROR (Status)) {
++          UniXNULog ("mailbox: failed updating boot-health slot (%r); booting fallback", Status);
++          return FindEntryIndexById (
++                   Config,
++                   (Health.FallbackEntryId[0] != '\0') ? Health.FallbackEntryId : "macos-prev",
++                   OutEntryIndex
++                   );
++        }
++        UniXNULog ("mailbox: trial boot in progress (%u attempt(s) left after this boot)", Health.RemainingAttempts);
 +        return FALSE;
 +      }
-+      *OutEntryIndex = Idx;
-+      return TRUE;
++
++      Health.State = X1E_HEALTH_STATE_FALLBACK;
++      Health.Seq  += 1;
++      (VOID)WriteHealthStateSlot (Config->Volume, NextHealthSlot, &Health);
++      UniXNULog (
++        "mailbox: trial boot failed 2 consecutive times; auto-fallback to '%a'",
++        (Health.FallbackEntryId[0] != '\0') ? Health.FallbackEntryId : "macos-prev"
++        );
++      return FindEntryIndexById (
++               Config,
++               (Health.FallbackEntryId[0] != '\0') ? Health.FallbackEntryId : "macos-prev",
++               OutEntryIndex
++               );
 +    }
 +  }
 +
-+  UniXNULog ("mailbox: requested entry '%a' not found in config", Best.TargetEntryId);
 +  return FALSE;
 +}
 diff --git a/UniXNUPkg/Library/UniXNULib/Main.c b/UniXNUPkg/Library/UniXNULib/Main.c
